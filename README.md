@@ -21,7 +21,7 @@ Watch the full two-story Aymeric House finished-to-cutaway walkthrough (Structur
 
 ## Walkthrough Video (Recorded Live in Pascal Editor)
 
-![Live Pascal Editor Walkthrough: One-Click IMC / ACCA Manual J Auto-Populate on a Two-Bedroom House, Priority #3 3D Duct Routing Around Plumbing DWV, Interactive 3D Air Handler & Joist-Bay Cutaway, Live Manual J Schedule, Cross-Trade Electrical Power Handoff, Priced BOM with IECC Insulation, and IMC Audit](https://github.com/kruschdev/pascal-plugin-hvac/releases/download/v0.2.0/demo-walkthrough.gif)
+![Live Pascal Editor Walkthrough: One-Click IMC / ACCA Manual J Auto-Populate on the Mediterranean Courtyard Villa Community Home (2,720 sq ft, Dual-Zone 7 Ton), Priority #3 3D Duct Routing, Interactive 3D Air Handler & Joist-Bay Cutaway, Live Manual J Schedule, Cross-Trade Electrical Power Handoff, Priced BOM with IECC Insulation, and Zero-Error IMC Audit](https://github.com/kruschdev/pascal-plugin-hvac/releases/download/v0.2.0/demo-walkthrough.gif)
 
 **[Watch Full 720p HD Narrated Walkthrough Video Recorded in Pascal Editor (`assets/demo-walkthrough.mp4`)](https://github.com/kruschdev/pascal-plugin-hvac/releases/download/v0.2.0/demo-walkthrough.mp4)**
 
