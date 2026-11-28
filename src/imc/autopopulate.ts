@@ -2418,6 +2418,7 @@ export function planHvacAutoPopulate(
     const mechRoom =
       chosenDedicatedRoom ??
       (!isAtticMountedAhu ? bestFallbackDedicated?.room : null) ??
+      zRooms.find((r) => r.category === 'closet') ??
       zRooms.find((r) => r.category === 'hallway') ??
       wetCoreRoom ??
       zRooms[0] ??
