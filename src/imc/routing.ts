@@ -1959,7 +1959,7 @@ export function routeHvacDuctRun(params: {
         flatSoffitMarginM,
         roofClearanceM: roofClearMarginM,
         reserveOnCommit: false,
-        extraObstacles: localObstacles,
+        extraObstacles: obstacles,
       })
 
       if (cavityRes.path.length >= 2) {
@@ -1997,7 +1997,7 @@ export function routeHvacDuctRun(params: {
 
   if (reserveOnCommit === true && cavityContext && bestPath.length >= 2) {
     cavityContext.occupancy.reserveRun({
-      runId: runId ?? `hvac-duct-${Math.round(from[0] * 100)}_${Math.round(to[0] * 100)}`,
+      runId: runId ?? `hvac-duct-${nextHvacCavityRunSeq++}`,
       trade: 'hvac',
       path: bestPath,
       halfXZ: ductHalfH,
@@ -2226,7 +2226,7 @@ export function routeCondensateDrain(params: {
         minSlopeInPerFt: slopeInPerFt,
         roofClearanceM: 0.06,
         reserveOnCommit: false,
-        extraObstacles: localObstacles,
+        extraObstacles: obstacles,
       })
       if (cavityCond.path.length >= 2) {
         const cand = cleanPath([...cavityCond.path])
@@ -2389,7 +2389,7 @@ export function routeCondensateDrain(params: {
 
   if (reserveOnCommit === true && cavityContext && best.length >= 2) {
     cavityContext.occupancy.reserveRun({
-      runId: runId ?? `hvac-condensate-${Math.round(from[0] * 100)}_${Math.round(to[0] * 100)}`,
+      runId: runId ?? `hvac-condensate-${nextHvacCavityRunSeq++}`,
       trade: 'hvac',
       path: best,
       halfXZ: 0.02,

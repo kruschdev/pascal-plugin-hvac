@@ -182,10 +182,11 @@ export function buildDuctRunCad(params: {
 
   if (path.length < 2) return g
 
+  const finiteOr = (v: number, fallback: number): number => (Number.isFinite(v) ? v : fallback)
   const mat = ductMaterialForSystem(pool, system, material)
-  const wM = Math.max(0.04, widthIn * INCHES_TO_METERS)
-  const hM = Math.max(0.04, heightIn * INCHES_TO_METERS)
-  const rM = Math.max(0.018, (diameterIn * INCHES_TO_METERS) / 2)
+  const wM = Math.max(0.04, finiteOr(widthIn, 12) * INCHES_TO_METERS)
+  const hM = Math.max(0.04, finiteOr(heightIn, 8) * INCHES_TO_METERS)
+  const rM = Math.max(0.018, (finiteOr(diameterIn, 6) * INCHES_TO_METERS) / 2)
 
   // Shared unit geometries reused across all segments and collars
   const unitSegGeo =
@@ -196,11 +197,23 @@ export function buildDuctRunCad(params: {
   const rotMat = new Matrix4()
 
   for (let i = 1; i < path.length; i++) {
-    const a = new Vector3(path[i - 1]![0], path[i - 1]![1], path[i - 1]![2])
-    const b = new Vector3(path[i]![0], path[i]![1], path[i]![2])
+    const pa = path[i - 1]!
+    const pb = path[i]!
+    if (
+      !Number.isFinite(pa[0]) ||
+      !Number.isFinite(pa[1]) ||
+      !Number.isFinite(pa[2]) ||
+      !Number.isFinite(pb[0]) ||
+      !Number.isFinite(pb[1]) ||
+      !Number.isFinite(pb[2])
+    ) {
+      continue
+    }
+    const a = new Vector3(pa[0], pa[1], pa[2])
+    const b = new Vector3(pb[0], pb[1], pb[2])
     const delta = new Vector3().subVectors(b, a)
     const len = delta.length()
-    if (len < 0.01) continue
+    if (!Number.isFinite(len) || len < 0.01) continue
 
     const dir = delta.clone().normalize()
     const quat = new Quaternion()
@@ -242,8 +255,15 @@ export function buildDuctRunCad(params: {
     const barThick = 0.025
     const barDepth = 0.035
     for (const clr of clearances) {
-      const frameW = Math.max(0.08, clr.openingWidthIn * INCHES_TO_METERS)
-      const frameH = Math.max(0.08, clr.openingHeightIn * INCHES_TO_METERS)
+      if (
+        !Number.isFinite(clr.position[0]) ||
+        !Number.isFinite(clr.position[1]) ||
+        !Number.isFinite(clr.position[2])
+      ) {
+        continue
+      }
+      const frameW = Math.max(0.08, finiteOr(clr.openingWidthIn, 8) * INCHES_TO_METERS)
+      const frameH = Math.max(0.08, finiteOr(clr.openingHeightIn, 8) * INCHES_TO_METERS)
       const collarMat = clr.codeCompliant ? pool.galvanizedSheet : pool.dangerRed
       const collarGroup = new Group()
       collarGroup.name = `hvac-collar-${clr.memberKind ?? 'stud'}`
@@ -267,7 +287,8 @@ export function buildDuctRunCad(params: {
 
       collarGroup.add(topBar, botBar, leftBar, rightBar)
 
-      const [nx, nz] = clr.wallNormal
+      const nx = finiteOr(clr.wallNormal[0], 0)
+      const nz = finiteOr(clr.wallNormal[1], 1)
       if (clr.memberKind === 'top-plate' || clr.memberKind === 'sole-plate') {
         // Vertical duct piercing horizontal top/sole plate -> collar lies flat in XZ around duct perimeter
         collarGroup.rotation.order = 'YXZ'
@@ -275,7 +296,7 @@ export function buildDuctRunCad(params: {
         collarGroup.rotation.x = Math.PI / 2
       } else if (clr.memberKind === 'dropped-soffit' && clr.ductDirection) {
         // Horizontal under-joist chase -> collar plane perpendicular to duct travel direction
-        collarGroup.rotation.y = Math.atan2(clr.ductDirection[0], clr.ductDirection[2])
+        collarGroup.rotation.y = Math.atan2(finiteOr(clr.ductDirection[0], 0), finiteOr(clr.ductDirection[2], 1))
       } else {
         collarGroup.rotation.y = Math.atan2(nx, nz)
       }

@@ -145,15 +145,18 @@ export function buildHvacEquipmentCad(params: {
   }
 
   if (equipmentKind === 'erv-ventilator' || equipmentKind === 'dehumidifier-whole-house') {
+    const bodyH = 0.46
     const body = new Mesh(
-      new BoxGeometry(0.62, 0.46, 0.42),
+      new BoxGeometry(0.62, bodyH, 0.42),
       equipmentKind === 'erv-ventilator' ? pool.freshGreen : pool.cabinetSlate,
     )
+    body.position.y = bodyH / 2
     g.add(body)
+    const collarY = equipmentKind === 'erv-ventilator' ? 0.26 : 0.21
     for (const dx of [-0.18, 0.18]) {
       const collar = new Mesh(new CylinderGeometry(0.075, 0.075, 0.12, 12), pool.galvanizedSheet)
       collar.rotation.z = Math.PI / 2
-      collar.position.set(dx >= 0 ? 0.36 : -0.36, 0.06, 0)
+      collar.position.set(dx >= 0 ? 0.36 : -0.36, collarY, 0)
       g.add(collar)
     }
     return g

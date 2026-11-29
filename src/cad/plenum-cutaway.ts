@@ -31,9 +31,9 @@ export function buildHvacPlenumCad(params: {
   const g = new Group()
   g.name = `hvac-plenum-${plenumKind}`
 
-  const w = Math.max(0.24, widthIn * 0.0254)
-  const h = Math.max(0.2, heightIn * 0.0254)
-  const d = Math.max(0.24, depthIn * 0.0254)
+  const w = Math.max(0.24, (Number.isFinite(widthIn) ? widthIn : 18) * 0.0254)
+  const h = Math.max(0.2, (Number.isFinite(heightIn) ? heightIn : 10) * 0.0254)
+  const d = Math.max(0.24, (Number.isFinite(depthIn) ? depthIn : 22) * 0.0254)
 
   const mat =
     plenumKind === 'supply-plenum'
@@ -152,7 +152,8 @@ export function buildWiredAirHandlerCutawayCad(params: {
   const damperHandleGeo = new BoxGeometry(0.06, 0.012, 0.015)
   for (let i = 0; i < branchCount; i++) {
     const branch = supplyBranches[i]
-    const diamIn = branch?.diameterIn ?? 6
+    const rawDiamIn = branch?.diameterIn
+    const diamIn = typeof rawDiamIn === 'number' && Number.isFinite(rawDiamIn) ? rawDiamIn : 6
     const rScale = Math.max(0.75, Math.min(1.25, diamIn / 6))
     const x = 0.38 + i * 0.22
     const collar = new Mesh(branchCollarGeo, pool.supplyBranchCyan)

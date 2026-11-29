@@ -733,6 +733,7 @@ function snapPointToRoomWall(
   }>,
   y: number,
   insetM = 0.06,
+  footprintContains?: (x: number, z: number) => boolean,
 ): { position: Vec3; rotation: number } {
   let bestPos: Vec3 = [round2(room.centroid[0]), round2(y), round2(room.centroid[1])]
   let bestRot = 0
@@ -753,7 +754,8 @@ function snapPointToRoomWall(
         // Prefer interior partition walls (other side is also inside the building) and spots close to room center
         const otherX = wx - w.nx * sign * (w.thicknessM / 2 + 0.35)
         const otherZ = wz - w.nz * sign * (w.thicknessM / 2 + 0.35)
-        const isInteriorWall = !pointInPolygon2D(otherX, otherZ, room.polygon) && w.lengthM >= 1.2
+        const otherInsideBuilding = footprintContains ? footprintContains(otherX, otherZ) : true
+        const isInteriorWall = otherInsideBuilding && !pointInPolygon2D(otherX, otherZ, room.polygon) && w.lengthM >= 1.2
         const score = (isInteriorWall ? 20 : 0) + (frac === 0.5 ? 4 : 0) - distToCentroid
         if (score > bestScore) {
           bestScore = score
@@ -1096,8 +1098,13 @@ function plannedSpecsToObstacles(
     const w = spec?.dimensionsM[0] ?? 0.64
     const h = eq.heightM ?? spec?.dimensionsM[1] ?? 1.4
     const d = spec?.dimensionsM[2] ?? 0.64
-    const halfX = (eq.orientation === 'horizontal' ? 1.32 : w) / 2 + 0.04
-    const halfZ = (eq.orientation === 'horizontal' ? 0.56 : d) / 2 + 0.04
+    const localW = eq.orientation === 'horizontal' ? 1.32 : w
+    const localD = eq.orientation === 'horizontal' ? 0.56 : d
+    const rot = Number.isFinite(eq.rotation) ? eq.rotation : 0
+    const absCos = Math.abs(Math.cos(rot))
+    const absSin = Math.abs(Math.sin(rot))
+    const halfX = (localW * absCos + localD * absSin) / 2 + 0.04
+    const halfZ = (localW * absSin + localD * absCos) / 2 + 0.04
     out.push({
       id: `zone_obs_${eq.id}`,
       nodeId: eq.id,
@@ -1114,9 +1121,14 @@ function plannedSpecsToObstacles(
     })
   }
   for (const pl of plList) {
-    const halfW = Math.max(0.18, (pl.widthIn * INCHES_TO_METERS) / 2)
+    const plLocalW = Math.max(0.36, pl.widthIn * INCHES_TO_METERS)
+    const plLocalD = Math.max(0.36, pl.depthIn * INCHES_TO_METERS)
+    const plRot = Number.isFinite(pl.rotation) ? pl.rotation : 0
+    const plCos = Math.abs(Math.cos(plRot))
+    const plSin = Math.abs(Math.sin(plRot))
+    const halfW = (plLocalW * plCos + plLocalD * plSin) / 2
     const halfH = Math.max(0.12, (pl.heightM ?? pl.heightIn * INCHES_TO_METERS) / 2)
-    const halfD = Math.max(0.18, (pl.depthIn * INCHES_TO_METERS) / 2)
+    const halfD = (plLocalW * plSin + plLocalD * plCos) / 2
     out.push({
       id: `zone_obs_${pl.id}`,
       nodeId: pl.id,
@@ -1179,8 +1191,13 @@ function reservePlannedSpecsOnOccupancy(
     const w = spec?.dimensionsM[0] ?? 0.64
     const h = eq.heightM ?? spec?.dimensionsM[1] ?? 1.4
     const d = spec?.dimensionsM[2] ?? 0.64
-    const halfX = (eq.orientation === 'horizontal' ? 1.32 : w) / 2 + 0.04
-    const halfZ = (eq.orientation === 'horizontal' ? 0.56 : d) / 2 + 0.04
+    const localW = eq.orientation === 'horizontal' ? 1.32 : w
+    const localD = eq.orientation === 'horizontal' ? 0.56 : d
+    const rot = Number.isFinite(eq.rotation) ? eq.rotation : 0
+    const absCos = Math.abs(Math.cos(rot))
+    const absSin = Math.abs(Math.sin(rot))
+    const halfX = (localW * absCos + localD * absSin) / 2 + 0.04
+    const halfZ = (localW * absSin + localD * absCos) / 2 + 0.04
     occupancy.reserveBox({
       id: `zone_occ_${eq.id}`,
       nodeId: eq.id,
@@ -1198,9 +1215,14 @@ function reservePlannedSpecsOnOccupancy(
     })
   }
   for (const pl of plList) {
-    const halfW = Math.max(0.18, (pl.widthIn * INCHES_TO_METERS) / 2)
+    const plLocalW = Math.max(0.36, pl.widthIn * INCHES_TO_METERS)
+    const plLocalD = Math.max(0.36, pl.depthIn * INCHES_TO_METERS)
+    const plRot = Number.isFinite(pl.rotation) ? pl.rotation : 0
+    const plCos = Math.abs(Math.cos(plRot))
+    const plSin = Math.abs(Math.sin(plRot))
+    const halfW = (plLocalW * plCos + plLocalD * plSin) / 2
     const halfH = Math.max(0.12, (pl.heightM ?? pl.heightIn * INCHES_TO_METERS) / 2)
-    const halfD = Math.max(0.18, (pl.depthIn * INCHES_TO_METERS) / 2)
+    const halfD = (plLocalW * plSin + plLocalD * plCos) / 2
     occupancy.reserveBox({
       id: `zone_occ_${pl.id}`,
       nodeId: pl.id,
@@ -1718,6 +1740,7 @@ export function planHvacAutoPopulate(
   })()
   const roofEnvelope = buildAtticRoofEnvelope(nodes, levelId, bounds, levelH)
   const atticRoof = plenumLocation === 'attic' && roofEnvelope.hasRoofAbove ? roofEnvelope : undefined
+  const overheadRoof = roofEnvelope.hasRoofAbove && systemType !== 'rooftop-package' ? roofEnvelope : undefined
   const ridgeCenterX = roofEnvelope.ridgeAlongX ? bounds.cx : roofEnvelope.center
   const ridgeCenterZ = roofEnvelope.ridgeAlongX ? roofEnvelope.center : bounds.cz
   const ridgePeakY = roofEnvelope.roofYAt(ridgeCenterX, ridgeCenterZ)
@@ -2340,12 +2363,8 @@ export function planHvacAutoPopulate(
                   maxZ: round2(zBounds.maxZ - gableInsetM),
                 }
             : zBounds
-        const baseSearchX = roofEnvelope.ridgeAlongX
-          ? clampToSpan(ridgeBaseX, searchBounds.minX, searchBounds.maxX)
-          : clampToSpan(ridgeBaseX, searchBounds.minX, searchBounds.maxX)
-        const baseSearchZ = roofEnvelope.ridgeAlongX
-          ? clampToSpan(ridgeBaseZ, searchBounds.minZ, searchBounds.maxZ)
-          : clampToSpan(ridgeBaseZ, searchBounds.minZ, searchBounds.maxZ)
+        const baseSearchX = clampToSpan(ridgeBaseX, searchBounds.minX, searchBounds.maxX)
+        const baseSearchZ = clampToSpan(ridgeBaseZ, searchBounds.minZ, searchBounds.maxZ)
         const res = findClearSpotForRiser({
           baseX: baseSearchX,
           baseZ: baseSearchZ,
@@ -2910,7 +2929,7 @@ export function planHvacAutoPopulate(
           plenumLocation,
         })
         const path = dedupPathPts([...innerRoute.path, exitPt, dropBottomPt, gradeCornerPt, linesetCondStubPt])
-        const clashes = detectHvacClashes(path, obstacles, 0.03)
+        const clashes = detectHvacClashes(path, zObstacles, 0.03)
         const roofOk = !atticRoof || pathClearOfRoof(path, atticRoof, 0.03, 0.08)
         return { path, clashes, roofOk }
       }
@@ -4119,7 +4138,7 @@ export function planHvacAutoPopulate(
           if (
             lastPt &&
             Math.hypot(bootEntry[0] - lastPt[0], bootEntry[2] - lastPt[2]) > 0.05 &&
-            detectHvacClashes([lastPt, bootEntry], obstacles, retClashSpan).length === 0
+            detectHvacClashes([lastPt, bootEntry], zObstacles, retClashSpan).length === 0
           ) {
             retPath.push(bootEntry)
           }
@@ -4155,7 +4174,10 @@ export function planHvacAutoPopulate(
       zRooms.find((r) => r.category === 'office') ??
       zRooms[0] ??
       rooms[0]!
-    const statSnap = snapPointToRoomWall(statRoom, walls, 1.52, 0.05)
+    const strictBuildingContains = hasFootprintGeometry
+      ? (x: number, z: number) => isPointInsideBuildingFootprint(x, z, walls, rawRooms, 0.05)
+      : undefined
+    const statSnap = snapPointToRoomWall(statRoom, walls, 1.52, 0.05, strictBuildingContains)
     terminals.push({
       id: nextTermId(),
       name: `${zPrefix}Smart Thermostat (${zEquipSpec.thermostatCable})`,
@@ -4202,16 +4224,17 @@ export function planHvacAutoPopulate(
   const plenumY = primaryErvContext!.plenumY
   const atticLevelObstacles = obstacles.filter((o) => o.box.maxY >= atticPlatformY - 0.05)
 
-  // Helper to clamp exterior wall penetration height strictly below roof rafters or upper-story floor slab (VIS-01 / HVA-BUG-03 / R2-HVC-03)
+  // Helper to clamp exterior wall penetration height strictly below roof rafters or upper-story floor slab (VIS-01 / HVA-BUG-03 / R2-HVC-03 / R6-BUG-01)
   const clampExteriorExitY = (wx: number, wz: number, desiredY: number, halfSpan: number): number => {
     const soffitExitY = round2(Math.min(levelH - Math.max(0.18, halfSpan + 0.08), desiredY))
     if (!roofEnvelope.hasRoofAbove || (!useTrueAtticPlenum && (plenumLocation === 'attic' || plenumLocation === 'conditioned-soffit'))) {
       return soffitExitY
     }
-    if (!atticRoof) return desiredY
+    const roofForClamp = atticRoof ?? overheadRoof
+    if (!roofForClamp) return desiredY
     const wallX = clampToSpan(wx, bounds.minX, bounds.maxX)
     const wallZ = clampToSpan(wz, bounds.minZ, bounds.maxZ)
-    const roofCap = atticRoof.roofYAt(wallX, wallZ) - halfSpan - 0.1
+    const roofCap = roofForClamp.roofYAt(wallX, wallZ) - halfSpan - 0.1
     if (roofCap <= levelH + 0.05) return soffitExitY
     return round2(Math.min(desiredY, roofCap))
   }
@@ -4230,7 +4253,7 @@ export function planHvacAutoPopulate(
     const ervMaxY = maxPlenumYFor(ervHalfSpan)
     const ervObstacles: HvacObstacle[] = [
       ...obstacles,
-      ...(zonePlans.length > 1 ? priorZoneObstacles : []),
+      ...priorZoneObstacles,
       {
         id: indoorId,
         nodeId: indoorId,
@@ -4502,7 +4525,7 @@ export function planHvacAutoPopulate(
         maxPlenumY: ervMaxY,
         ductHalfSpanM: ervHalfSpan,
         allowDiagonalBranch: false,
-        obstacles,
+        obstacles: ervObstacles,
         xzBounds: indoorBounds,
         roofEnvelope: atticRoof,
         footprintContains,
@@ -4517,7 +4540,7 @@ export function planHvacAutoPopulate(
           fullPath.push(p)
         }
       }
-      return { path: fullPath, clashes: detectHvacClashes(fullPath, obstacles, ervHalfSpan) }
+      return { path: fullPath, clashes: detectHvacClashes(fullPath, ervObstacles, ervHalfSpan) }
     }
 
     let chosenIntake = intakeCandidates[0]!
@@ -4578,12 +4601,21 @@ export function planHvacAutoPopulate(
         const exCappedBelowSlab =
           plenumLocation === 'conditioned-soffit' || !roofEnvelope.hasRoofAbove || systemType === 'rooftop-package'
         const exSoffitCapY = round2(levelH - Math.max(0.16, exHalfSpan + 0.06))
+        const exOverheadMaxY = overheadRoof ? round2(Math.max(exSoffitCapY, ridgePeakY - exHalfSpan - 0.1)) : undefined
         const fanY = systemType === 'rooftop-package' ? round2(levelH - 0.18) : round2(levelH - 0.05)
         const rawExPlenumY = exCappedBelowSlab ? exSoffitCapY : round2(levelH + ceilingJoistClearM + exHalfSpan + 0.04)
+        const exUpperCapY =
+          exMaxY !== undefined && exMaxY > 0
+            ? exOverheadMaxY !== undefined
+              ? Math.min(exMaxY, exOverheadMaxY)
+              : exMaxY
+            : exOverheadMaxY
         const exPlenumY = exCappedBelowSlab
           ? rawExPlenumY
-          : exMaxY !== undefined && plenumLocation === 'attic'
-            ? Math.min(rawExPlenumY, exMaxY)
+          : exUpperCapY !== undefined
+            ? Math.min(rawExPlenumY, exUpperCapY) <= levelH + 0.05
+              ? exSoffitCapY
+              : Math.min(rawExPlenumY, exUpperCapY)
             : rawExPlenumY
         const fanRes = findClearSpotForRiser({
           baseX: room.centroid[0],
@@ -4635,11 +4667,7 @@ export function planHvacAutoPopulate(
           clampExteriorExitY,
           footprintContains,
         })
-        const exRouteMaxY = exCappedBelowSlab
-          ? exSoffitCapY
-          : exMaxY !== undefined && exMaxY > 0
-            ? exMaxY
-            : undefined
+        const exRouteMaxY = exCappedBelowSlab ? exSoffitCapY : exUpperCapY
         const exRoute = routeHeaderSafeExhaustRun({
           from: fanPos,
           targets: bathTargets,
@@ -4649,7 +4677,7 @@ export function planHvacAutoPopulate(
           obstacles,
           openingPrisms: levelOpeningPrisms,
           indoorBounds,
-          roofEnvelope: atticRoof,
+          roofEnvelope: overheadRoof,
           footprintContains,
           interiorCorridorSpines,
           cavityContext,
@@ -4688,14 +4716,23 @@ export function planHvacAutoPopulate(
         const hoodCappedBelowSlab =
           plenumLocation === 'conditioned-soffit' || !roofEnvelope.hasRoofAbove || systemType === 'rooftop-package'
         const hoodSoffitCapY = round2(levelH - Math.max(0.16, hoodHalfSpan + 0.06))
+        const hoodOverheadMaxY = overheadRoof ? round2(Math.max(hoodSoffitCapY, ridgePeakY - hoodHalfSpan - 0.1)) : undefined
         const hoodY = round2(Math.min(levelH - 0.5, 1.78))
         const rawHoodPlenumY = hoodCappedBelowSlab
           ? hoodSoffitCapY
           : round2(levelH + ceilingJoistClearM + hoodHalfSpan + 0.04)
+        const hoodUpperCapY =
+          hoodMaxY !== undefined && hoodMaxY > 0
+            ? hoodOverheadMaxY !== undefined
+              ? Math.min(hoodMaxY, hoodOverheadMaxY)
+              : hoodMaxY
+            : hoodOverheadMaxY
         const hoodPlenumY = hoodCappedBelowSlab
           ? rawHoodPlenumY
-          : hoodMaxY !== undefined && plenumLocation === 'attic'
-            ? Math.min(rawHoodPlenumY, hoodMaxY)
+          : hoodUpperCapY !== undefined
+            ? Math.min(rawHoodPlenumY, hoodUpperCapY) <= levelH + 0.05
+              ? hoodSoffitCapY
+              : Math.min(rawHoodPlenumY, hoodUpperCapY)
             : rawHoodPlenumY
         const hoodRes = findClearSpotForRiser({
           baseX: room.centroid[0],
@@ -4747,11 +4784,7 @@ export function planHvacAutoPopulate(
           clampExteriorExitY,
           footprintContains,
         })
-        const hoodRouteMaxY = hoodCappedBelowSlab
-          ? hoodSoffitCapY
-          : hoodMaxY !== undefined && hoodMaxY > 0
-            ? hoodMaxY
-            : undefined
+        const hoodRouteMaxY = hoodCappedBelowSlab ? hoodSoffitCapY : hoodUpperCapY
         const hoodRoute = routeHeaderSafeExhaustRun({
           from: hoodFrom,
           targets: hoodTargets,
@@ -4761,7 +4794,7 @@ export function planHvacAutoPopulate(
           obstacles,
           openingPrisms: levelOpeningPrisms,
           indoorBounds,
-          roofEnvelope: atticRoof,
+          roofEnvelope: overheadRoof,
           footprintContains,
           interiorCorridorSpines,
           cavityContext,

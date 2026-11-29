@@ -91,7 +91,8 @@ export function buildHvacTerminalCad(params: {
     )
     inner.position.y = -0.022
     g.add(inner)
-    const r = Math.max(0.05, (neckSizeIn * 0.0254) / 2)
+    const safeNeckIn = Number.isFinite(neckSizeIn) ? neckSizeIn : 6
+    const r = Math.max(0.05, (safeNeckIn * 0.0254) / 2)
     const collar = new Mesh(new CylinderGeometry(r, r, 0.02, 14), pool.galvanizedSheet)
     collar.position.y = 0.01
     g.add(collar)
