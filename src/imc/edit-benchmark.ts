@@ -15,7 +15,9 @@
  */
 
 import {
+  DEFAULT_TERMINAL_EQUIVALENT_LENGTH_FT,
   type DuctAirMaterial,
+  DuctNetworkSizingError,
   type ManualDFanStaticInput,
   type ManualDNetworkItem,
   type SizedNetworkAirflowType,
@@ -72,7 +74,12 @@ export type MutationBoundaryPlan = {
   allowAddSegmentIds?: readonly string[]
   allowModifyTerminalIds?: readonly string[]
   allowModifySegmentIds?: readonly string[]
+  /** Shared allowed modified fields (used when kind-specific overrides are omitted). */
   allowModifyFields?: readonly string[]
+  /** Optional terminal-specific allowed modified fields (overrides `allowModifyFields` for terminals). */
+  allowModifyTerminalFields?: readonly string[]
+  /** Optional segment-specific allowed modified fields (overrides `allowModifyFields` for segments). */
+  allowModifySegmentFields?: readonly string[]
 }
 
 export type BenchmarkTaskId = 'T1' | 'T2' | 'T3' | 'T4' | 'T5' | 'T6'
@@ -112,17 +119,20 @@ export type BenchmarkGradeResult = {
   findings: readonly BenchmarkFinding[]
 }
 
-/** Standard ray-casting point-in-polygon check (inclusive of boundary vertices/edges). */
+/** Standard ray-casting point-in-polygon check (inclusive of boundary vertices/edges, rejects degenerate <3-vertex polygons). */
 export function pointInBenchmarkPolygon(point: Point2D, polygon: readonly Point2D[]): boolean {
+  if (polygon.length < 3) return false
   const [px, py] = point
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return false
   let inside = false
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
     const [xi, yi] = polygon[i]!
     const [xj, yj] = polygon[j]!
-    // Check collinear on-segment boundary
+    const edgeLen = Math.hypot(xj - xi, yj - yi)
     const cross = (py - yi) * (xj - xi) - (px - xi) * (yj - yi)
     if (
-      Math.abs(cross) < 1e-9 &&
+      edgeLen > 0 &&
+      Math.abs(cross) <= 1e-9 * edgeLen &&
       px >= Math.min(xi, xj) - 1e-9 &&
       px <= Math.max(xi, xj) + 1e-9 &&
       py >= Math.min(yi, yj) - 1e-9 &&
@@ -136,8 +146,14 @@ export function pointInBenchmarkPolygon(point: Point2D, polygon: readonly Point2
   return inside
 }
 
+/** Canonical, key-order-independent JSON serialization (safe for `undefined`). */
 function stableJson(value: unknown): string {
-  return JSON.stringify(value)
+  if (value === undefined) return 'undefined'
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((v) => stableJson(v)).join(',')}]`
+  const rec = value as Record<string, unknown>
+  const keys = Object.keys(rec).sort()
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(rec[k])}`).join(',')}}`
 }
 
 function diffChangedFields(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
@@ -150,8 +166,9 @@ function diffChangedFields(before: Record<string, unknown>, after: Record<string
 }
 
 /**
- * Deterministic mutation-boundary guard: rejects any unapproved addition, deletion,
- * entity mutation, or out-of-scope field edit between `starter` and `candidate`.
+ * Deterministic mutation-boundary guard: rejects any unapproved top-level change,
+ * duplicate ID, addition, deletion, entity mutation, or out-of-scope field edit
+ * between `starter` and `candidate`.
  */
 export function checkMutationBoundary(
   starter: BenchmarkMechanicalPlan,
@@ -163,8 +180,38 @@ export function checkMutationBoundary(
   const allowedAddS = new Set(boundary.allowAddSegmentIds ?? [])
   const allowedModT = new Set(boundary.allowModifyTerminalIds ?? [])
   const allowedModS = new Set(boundary.allowModifySegmentIds ?? [])
-  const allowedFields = boundary.allowModifyFields ? new Set(boundary.allowModifyFields) : null
+  const terminalFields = boundary.allowModifyTerminalFields
+    ? new Set(boundary.allowModifyTerminalFields)
+    : boundary.allowModifyFields
+      ? new Set(boundary.allowModifyFields)
+      : null
+  const segmentFields = boundary.allowModifySegmentFields
+    ? new Set(boundary.allowModifySegmentFields)
+    : boundary.allowModifyFields
+      ? new Set(boundary.allowModifyFields)
+      : null
 
+  if (starter.version !== candidate.version) {
+    findings.push({
+      check: 'mutation-boundary',
+      severity: 'error',
+      message: 'Plan version is locked and must not be mutated.',
+    })
+  }
+  if (starter.occupancy !== candidate.occupancy) {
+    findings.push({
+      check: 'mutation-boundary',
+      severity: 'error',
+      message: `Plan occupancy (${starter.occupancy ?? 'default'}) is locked and must not be mutated.`,
+    })
+  }
+  if (stableJson(starter.fan ?? null) !== stableJson(candidate.fan ?? null)) {
+    findings.push({
+      check: 'mutation-boundary',
+      severity: 'error',
+      message: 'Plan fan static specification is locked and must not be mutated.',
+    })
+  }
   if (stableJson(starter.spaces) !== stableJson(candidate.spaces)) {
     findings.push({
       check: 'mutation-boundary',
@@ -186,9 +233,23 @@ export function checkMutationBoundary(
     afterList: readonly T[],
     allowAdd: Set<string>,
     allowMod: Set<string>,
+    allowedFields: Set<string> | null,
   ): void => {
     const beforeMap = new Map(beforeList.map((item) => [item.id, item]))
-    const afterMap = new Map(afterList.map((item) => [item.id, item]))
+    const afterMap = new Map<string, T>()
+
+    for (const item of afterList) {
+      if (afterMap.has(item.id)) {
+        findings.push({
+          check: 'mutation-boundary',
+          severity: 'error',
+          itemId: item.id,
+          message: `Duplicate ${label} ID ${item.id} in candidate plan.`,
+        })
+      } else {
+        afterMap.set(item.id, item)
+      }
+    }
 
     for (const [id] of beforeMap) {
       if (!afterMap.has(id)) {
@@ -240,8 +301,8 @@ export function checkMutationBoundary(
     }
   }
 
-  checkCollection('terminal', starter.terminals, candidate.terminals, allowedAddT, allowedModT)
-  checkCollection('segment', starter.segments, candidate.segments, allowedAddS, allowedModS)
+  checkCollection('terminal', starter.terminals, candidate.terminals, allowedAddT, allowedModT, terminalFields)
+  checkCollection('segment', starter.segments, candidate.segments, allowedAddS, allowedModS, segmentFields)
 
   return findings
 }
@@ -268,7 +329,7 @@ export function validateBenchmarkPlan(
   // 1. CFM conservation per space
   const suppliedBySpace = new Map<string, number>()
   for (const t of supplyTerminals) {
-    if (t.requiredCfm != null && t.requiredCfm > 0) {
+    if (t.requiredCfm != null && Number.isFinite(t.requiredCfm) && t.requiredCfm > 0) {
       suppliedBySpace.set(t.spaceId, (suppliedBySpace.get(t.spaceId) ?? 0) + t.requiredCfm)
     }
   }
@@ -288,13 +349,13 @@ export function validateBenchmarkPlan(
         check: 'cfm-conservation',
         severity: 'error',
         spaceId: space.id,
-        message: `Space ${space.id} supplied ${supplied} CFM != required ${space.designCfm} CFM (±${tol.toFixed(0)}).`,
+        message: `Space ${space.id} supplied ${supplied} CFM != required ${space.designCfm} CFM (+/-${tol.toFixed(0)}).`,
       })
     }
   }
 
-  // 2. Terminal-in-room containment
-  for (const t of supplyTerminals) {
+  // 2. Terminal-in-room containment (all terminals, not just supply)
+  for (const t of plan.terminals) {
     const space = spacesById.get(t.spaceId)
     if (!space) {
       findings.push({
@@ -332,7 +393,7 @@ export function validateBenchmarkPlan(
       kind: 'terminal' as const,
       airflowType: t.airflowType,
       requiredCfm: t.requiredCfm,
-      equivalentLengthFt: t.equivalentLengthFt ?? 25,
+      equivalentLengthFt: t.equivalentLengthFt ?? DEFAULT_TERMINAL_EQUIVALENT_LENGTH_FT[t.airflowType],
       connectedItemRefs: t.connectedItemRefs,
     })),
     ...plan.segments.map((seg) => ({
@@ -347,50 +408,96 @@ export function validateBenchmarkPlan(
     })),
   ]
 
-  const networkResult = sizeManualDDuctNetwork(networkItems, {
-    fan: plan.fan ?? null,
-    occupancy: plan.occupancy ?? 'commercial',
-  })
-
-  for (const f of networkResult.findings) {
-    if (f.code === 'no-equipment-path' || f.code === 'dangling-reference' || f.code === 'mixed-system-segment') {
+  let networkResult: ReturnType<typeof sizeManualDDuctNetwork> | null = null
+  try {
+    networkResult = sizeManualDDuctNetwork(networkItems, {
+      fan: plan.fan ?? null,
+      occupancy: plan.occupancy ?? 'commercial',
+    })
+  } catch (error) {
+    if (error instanceof DuctNetworkSizingError) {
       findings.push({
-        check: 'connectivity',
+        check: error.code === 'duplicate-element-ref' ? 'connectivity' : 'duct-sizing',
         severity: 'error',
-        itemId: f.itemId,
-        message: f.message,
+        itemId: typeof error.subject === 'string' ? error.subject : undefined,
+        message: `${error.code}: ${error.message}`,
       })
+    } else {
+      throw error
     }
   }
 
-  const sizingFilter = options.checkDuctSizingIds ? new Set(options.checkDuctSizingIds) : null
-  for (const seg of networkResult.segments) {
-    if (sizingFilter && !sizingFilter.has(seg.itemId)) continue
-    if (!seg.grade) continue
-    if (seg.grade.actualDiameterIn !== seg.recommended.standardDiameterIn) {
-      findings.push({
-        check: 'duct-sizing',
-        severity: 'error',
-        itemId: seg.itemId,
-        message: `Segment ${seg.itemId} (${seg.cfm} CFM ${seg.role}) expected ${seg.recommended.standardDiameterIn} in, got ${seg.grade.actualDiameterIn} in.`,
-      })
+  if (networkResult) {
+    for (const f of networkResult.findings) {
+      if (f.code === 'no-equipment-path' || f.code === 'dangling-reference' || f.code === 'mixed-system-segment') {
+        findings.push({
+          check: 'connectivity',
+          severity: 'error',
+          itemId: f.itemId,
+          message: f.message,
+        })
+      } else if (f.code === 'missing-required-cfm') {
+        findings.push({
+          check: 'cfm-conservation',
+          severity: 'error',
+          itemId: f.itemId,
+          message: f.message,
+        })
+      } else if (f.severity === 'warning') {
+        findings.push({
+          check: 'duct-sizing',
+          severity: 'warning',
+          itemId: f.itemId,
+          message: f.message,
+        })
+      }
+    }
+
+    const sizingFilter = options.checkDuctSizingIds ? new Set(options.checkDuctSizingIds) : null
+    const sizedSegmentIds = new Set<string>()
+    for (const seg of networkResult.segments) {
+      sizedSegmentIds.add(seg.itemId)
+      if (sizingFilter && !sizingFilter.has(seg.itemId)) continue
+      if (!seg.grade) continue
+      if (seg.grade.actualDiameterIn !== seg.recommended.standardDiameterIn) {
+        findings.push({
+          check: 'duct-sizing',
+          severity: 'error',
+          itemId: seg.itemId,
+          message: `Segment ${seg.itemId} (${seg.cfm} CFM ${seg.role}) expected ${seg.recommended.standardDiameterIn} in, got ${seg.grade.actualDiameterIn} in.`,
+        })
+      }
+    }
+
+    // Ensure every explicitly checked duct segment actually carries airflow (blocks dead-ended 0-CFM stubs)
+    for (const requiredId of options.checkDuctSizingIds ?? []) {
+      if (!sizedSegmentIds.has(requiredId)) {
+        findings.push({
+          check: 'duct-sizing',
+          severity: 'error',
+          itemId: requiredId,
+          message: `Segment ${requiredId} carried 0 CFM (untraversed or disconnected) and could not be sized.`,
+        })
+      }
     }
   }
 
-  // 5. Equal terminal CFM balance in targeted multi-terminal spaces
+  // 5. Equal terminal CFM balance in targeted multi-terminal spaces (never filter out null terminals)
   for (const spaceId of options.checkTerminalBalanceSpaceIds ?? []) {
-    const terms = supplyTerminals.filter((t) => t.spaceId === spaceId && t.requiredCfm != null)
+    const terms = supplyTerminals.filter((t) => t.spaceId === spaceId)
     if (terms.length < 2) continue
-    const total = terms.reduce((s, t) => s + (t.requiredCfm ?? 0), 0)
+    const space = spacesById.get(spaceId)
+    const total = space && space.designCfm > 0 ? space.designCfm : terms.reduce((s, t) => s + (t.requiredCfm ?? 0), 0)
     const targetEach = total / terms.length
     for (const t of terms) {
-      if (Math.abs((t.requiredCfm ?? 0) - targetEach) > balTol) {
+      const actual = t.requiredCfm ?? 0
+      if (Math.abs(actual - targetEach) > balTol) {
         findings.push({
           check: 'terminal-cfm-balance',
           severity: 'error',
           itemId: t.id,
           spaceId,
-          message: `Terminal ${t.id} delivers ${t.requiredCfm} CFM vs equal-split target ${targetEach.toFixed(1)} CFM in ${spaceId}.`,
+          message: `Terminal ${t.id} delivers ${t.requiredCfm ?? 'null'} CFM vs equal-split target ${targetEach.toFixed(1)} CFM in ${spaceId}.`,
         })
       }
     }
@@ -431,7 +538,7 @@ export type BenchmarkCase = {
 }
 
 function buildBaselineBranchingPlan(): BenchmarkMechanicalPlan {
-  // 4-room branching commercial floorplate: AHU-1 -> MAIN-1 (650 CFM, 12") -> BR-1 (400 CFM, 10") & BR-2 (250 CFM, 9")
+  // 4-room branching commercial floorplate: AHU-1 -> MAIN-1 (650 CFM, 13") -> BR-1 (400 CFM, 11") & BR-2 (250 CFM, 9")
   // Room 1 (200 CFM: D-1A 100 + D-1B 100), Room 2 (200 CFM: D-2A 100 + D-2B 100),
   // Room 3 (150 CFM: D-3A 150), Room 4 (100 CFM: D-4A 100).
   return {
@@ -467,7 +574,7 @@ function buildBaselineBranchingPlan(): BenchmarkMechanicalPlan {
 }
 
 function clonePlan(plan: BenchmarkMechanicalPlan): BenchmarkMechanicalPlan {
-  return JSON.parse(JSON.stringify(plan)) as BenchmarkMechanicalPlan
+  return structuredClone(plan)
 }
 
 /**
@@ -478,8 +585,10 @@ export function createBranchingHvacBenchmarkSuite(): readonly BenchmarkCase[] {
   const oracleBase = buildBaselineBranchingPlan()
 
   // T1: Missing terminal D-4A (stub RO-4A already exists)
-  const t1Starter = clonePlan(oracleBase)
-  ;(t1Starter.terminals as BenchmarkTerminal[]).pop()
+  const t1Starter: BenchmarkMechanicalPlan = {
+    ...clonePlan(oracleBase),
+    terminals: clonePlan(oracleBase).terminals.filter((t) => t.id !== 'D-4A'),
+  }
   ;(t1Starter.segments.find((s) => s.id === 'RO-4A') as BenchmarkSegment).connectedItemRefs = ['BR-2']
 
   // T2: Terminal D-3A displaced outside SP-3
@@ -533,7 +642,7 @@ export function createBranchingHvacBenchmarkSuite(): readonly BenchmarkCase[] {
         mutationBoundary: {
           allowAddTerminalIds: ['D-4A'],
           allowModifySegmentIds: ['RO-4A'],
-          allowModifyFields: ['connectedItemRefs'],
+          allowModifySegmentFields: ['connectedItemRefs'],
         },
       },
       starter: t1Starter,
@@ -547,7 +656,7 @@ export function createBranchingHvacBenchmarkSuite(): readonly BenchmarkCase[] {
         prompt: 'Move terminal D-3A into the interior of SP-3.',
         mutationBoundary: {
           allowModifyTerminalIds: ['D-3A'],
-          allowModifyFields: ['position'],
+          allowModifyTerminalFields: ['position'],
         },
       },
       starter: t2Starter,
@@ -561,7 +670,7 @@ export function createBranchingHvacBenchmarkSuite(): readonly BenchmarkCase[] {
         prompt: 'Reconnect RO-2B to BR-1 so D-2B reaches AHU-1.',
         mutationBoundary: {
           allowModifySegmentIds: ['BR-1', 'RO-2B'],
-          allowModifyFields: ['connectedItemRefs'],
+          allowModifySegmentFields: ['connectedItemRefs'],
         },
       },
       starter: t3Starter,
@@ -575,7 +684,7 @@ export function createBranchingHvacBenchmarkSuite(): readonly BenchmarkCase[] {
         prompt: 'Resize branch BR-2 (250 CFM) to its standard round diameter.',
         mutationBoundary: {
           allowModifySegmentIds: ['BR-2'],
-          allowModifyFields: ['diameterIn'],
+          allowModifySegmentFields: ['diameterIn'],
         },
         checkDuctSizingIds: ['BR-2'],
       },
@@ -590,7 +699,7 @@ export function createBranchingHvacBenchmarkSuite(): readonly BenchmarkCase[] {
         prompt: 'Balance D-1A and D-1B equally to meet SP-1 200 CFM load.',
         mutationBoundary: {
           allowModifyTerminalIds: ['D-1A', 'D-1B'],
-          allowModifyFields: ['requiredCfm'],
+          allowModifyTerminalFields: ['requiredCfm'],
         },
         checkTerminalBalanceSpaceIds: ['SP-1'],
       },
@@ -607,7 +716,7 @@ export function createBranchingHvacBenchmarkSuite(): readonly BenchmarkCase[] {
           allowAddTerminalIds: ['D-4B'],
           allowAddSegmentIds: ['RO-4B'],
           allowModifySegmentIds: ['MAIN-1', 'BR-2'],
-          allowModifyFields: ['connectedItemRefs', 'diameterIn'],
+          allowModifySegmentFields: ['connectedItemRefs', 'diameterIn'],
         },
         checkDuctSizingIds: ['MAIN-1', 'BR-2', 'RO-4B'],
         checkTerminalBalanceSpaceIds: ['SP-4'],

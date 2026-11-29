@@ -9,9 +9,26 @@ import { HVAC_SCHEDULE_VIEW_ID } from './hvac-panel'
 
 export default function HvacChatCard({ toolName, output, state, actions }: ChatToolCardProps) {
   const data = output?.data as Record<string, unknown> | undefined
-  const findings = Array.isArray(data?.findings)
-    ? (data.findings as Array<{ id: string; title: string; codeRef: string; nodeIds?: string[] }>)
-    : []
+  const rawFindings = Array.isArray(data?.findings) ? (data.findings as Array<Record<string, unknown>>) : []
+  const findings = rawFindings.map((f, idx) => {
+    if (typeof f.codeRef === 'string') {
+      return {
+        key: typeof f.id === 'string' && f.id ? f.id : `imc-${idx}`,
+        badge: f.codeRef,
+        text: typeof f.title === 'string' ? f.title : '',
+        nodeIds: Array.isArray(f.nodeIds) ? (f.nodeIds.filter((n): n is string => typeof n === 'string')) : [],
+      }
+    }
+    const code = typeof f.code === 'string' ? f.code : 'finding'
+    const ref = typeof f.elementRef === 'string' ? f.elementRef : ''
+    const itemId = typeof f.itemId === 'string' ? f.itemId : ''
+    return {
+      key: `${ref || itemId || 'net'}:${code}:${idx}`,
+      badge: code,
+      text: typeof f.message === 'string' ? f.message : '',
+      nodeIds: itemId && itemId !== 'fan' ? [itemId] : [],
+    }
+  })
   const scheduleObj = data?.schedule as
     | {
         manualJ?: { recommendedTons?: number; designTotalCfm?: number; totalCoolingBtuh?: number; totalHeatingBtuh?: number }
@@ -152,16 +169,16 @@ export default function HvacChatCard({ toolName, output, state, actions }: ChatT
         </div>
       )}
 
-      {/* Summary for hvac_audit_imc */}
+      {/* Summary for hvac_audit_imc & hvac_size_duct_network findings */}
       {findings.slice(0, 4).map((f) => (
-        <div key={f.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+        <div key={f.key} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
           <span>
-            <strong>{f.codeRef}</strong>: {f.title}
+            <strong>{f.badge}</strong>: {f.text}
           </span>
-          {f.nodeIds && f.nodeIds.length > 0 && (
+          {f.nodeIds.length > 0 && (
             <button
               type="button"
-              onClick={() => actions.select(f.nodeIds!)}
+              onClick={() => actions.select(f.nodeIds)}
               style={{ background: 'transparent', border: 'none', color: '#38bdf8', cursor: 'pointer', fontSize: 11 }}
             >
               Select

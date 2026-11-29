@@ -10,10 +10,13 @@ import {
   checkMutationBoundary,
   connectCoincidentDuctPorts,
   createBranchingHvacBenchmarkSuite,
+  ductSectionAreaSqFt,
   extractSceneDuctNetwork,
   flatOvalEquivalentDiameterIn,
   getAshrae901AssemblyDefaults,
+  gradeExistingDuctSection,
   gradeMechanicalPlanEdit,
+  pointInBenchmarkPolygon,
   resolveSolarOrientationBucket,
   sizeManualDDuctNetwork,
   sizeRoundDuctExact,
@@ -268,7 +271,7 @@ describe('Deterministic T1-T6 Mechanical-Plan Agent-Edit Benchmark & Mutation-Bo
   test('Mutation-boundary guard blocks unapproved collateral edits even when mechanical physics passes', () => {
     const suite = createBranchingHvacBenchmarkSuite()
     const t4 = suite.find((c) => c.task.id === 'T4')!
-    const sneakyCandidate = JSON.parse(JSON.stringify(t4.oracle)) as typeof t4.oracle
+    const sneakyCandidate = structuredClone(t4.oracle)
     // Fix BR-2 properly, BUT also sneakily mutate locked terminal D-1A position inside SP-1
     ;(sneakyCandidate.terminals.find((t) => t.id === 'D-1A') as { position: readonly [number, number] }).position = [4, 5]
 
@@ -378,7 +381,7 @@ describe('Native Pascal HVAC Interop, Idempotent apply_patch Batching & ASHRAE 6
     expect(mainPatch.data.metadata.tag).toBe('MAIN-SUPPLY')
 
     // Apply patches to scene and verify Pass 2 is 100% idempotent (0 patches emitted!)
-    const patchedScene: Record<string, Record<string, unknown>> = JSON.parse(JSON.stringify(nativeScene))
+    const patchedScene: Record<string, Record<string, unknown>> = structuredClone(nativeScene)
     for (const p of batch1.patches) {
       const target = patchedScene[p.id]!
       if (p.data.diameter !== undefined) target.diameter = p.data.diameter
@@ -452,5 +455,149 @@ describe('Native Pascal HVAC Interop, Idempotent apply_patch Batching & ASHRAE 6
     expect(north.solarBtuh).toBe(3960)
     expect(west.totalEnvelopeBtuh).toBe(9860)
     expect(() => calculateEnvelopeAndSolarLoad({ climateZone: '4A', coolingDeltaTF: -1, surfaces: [] })).toThrow(RangeError)
+  })
+})
+
+describe('Round 3 Carbon Audit Regressions (BUG-01..14, OPT-01..09, CON-01..06)', () => {
+  test('BUG-02 & OPT-05: True rectangular/oval area velocity grading avoids Huebscher De false positives', () => {
+    // 24"x6" trunk at 800 CFM has true area = 1.0 sq ft -> true velocity = 800 FPM (<= 900 FPM residential main cap),
+    // whereas Huebscher De = 12.42" would falsely report 951 FPM!
+    const rec = sizeRoundDuctExact({ cfm: 800, role: 'main', airflowType: 'supply', occupancy: 'residential', frictionRateInWgPer100Ft: 0.1 })
+    expect(ductSectionAreaSqFt({ shape: 'rectangular', widthIn: 24, heightIn: 6 })).toBe(1)
+    const grade = gradeExistingDuctSection({
+      existing: { shape: 'rectangular', widthIn: 24, heightIn: 6 },
+      recommended: rec,
+    })
+    expect(grade.actualVelocityFpm).toBe(800)
+    expect(grade.velocityExceeded).toBe(false)
+    // Wide non-round section above 16" (exactDiameterIn = 16.2", standard = 18") with De = 17.64" is NOT undersized
+    const recLarge = sizeRoundDuctExact({ cfm: 1700, role: 'main', airflowType: 'supply', occupancy: 'commercial', frictionRateInWgPer100Ft: 0.08 })
+    const largeGrade = gradeExistingDuctSection({
+      existing: { shape: 'rectangular', widthIn: 20, heightIn: 14 },
+      recommended: recLarge,
+    })
+    expect(largeGrade.status).toBe('ok')
+    expect(() => gradeExistingDuctSection({ existing: { shape: 'round', diameterIn: 8 }, recommended: rec, toleranceIn: -0.1 })).toThrow(DuctNetworkSizingError)
+  })
+
+  test('BUG-03, BUG-04 & OPT-04: Blower TEL ignores exhaust/OA fans, BFS skips leaf terminals, and plenums preserve main role', () => {
+    const res = sizeManualDDuctNetwork(
+      [
+        { id: 'ahu', elementRef: 'AHU', kind: 'equipment', airflowType: 'unknown', connectedItemRefs: ['PLEN'] },
+        { id: 'plen', elementRef: 'PLEN', kind: 'fitting', airflowType: 'supply', equivalentLengthFt: 20, connectedItemRefs: ['AHU', 'MAIN'] },
+        { id: 'main', elementRef: 'MAIN', kind: 'segment', airflowType: 'supply', lengthFt: 60, connectedItemRefs: ['PLEN', 'B1', 'B2'] },
+        { id: 'b1', elementRef: 'B1', kind: 'segment', airflowType: 'supply', lengthFt: 20, connectedItemRefs: ['MAIN', 'T1'] },
+        { id: 'b2', elementRef: 'B2', kind: 'segment', airflowType: 'supply', lengthFt: 20, connectedItemRefs: ['MAIN', 'T2'] },
+        // T1 touches T2 directly (e.g. close registers) AND T2 touches B2: BFS must NOT traverse through T1 to reach T2
+        { id: 't1', elementRef: 'T1', kind: 'terminal', airflowType: 'supply', requiredCfm: 100, equivalentLengthFt: 20, connectedItemRefs: ['B1', 'T2'] },
+        { id: 't2', elementRef: 'T2', kind: 'terminal', airflowType: 'supply', requiredCfm: 100, equivalentLengthFt: 20, connectedItemRefs: ['B2', 'T1'] },
+        // Separate bath exhaust fan with 500 ft run must NOT inflate the AHU blower's TEL!
+        { id: 'exfan', elementRef: 'EXFAN', kind: 'equipment', airflowType: 'exhaust', connectedItemRefs: ['EXSEG'] },
+        { id: 'exseg', elementRef: 'EXSEG', kind: 'segment', airflowType: 'exhaust', lengthFt: 500, connectedItemRefs: ['EXFAN', 'EXGR'] },
+        { id: 'exgr', elementRef: 'EXGR', kind: 'terminal', airflowType: 'exhaust', requiredCfm: 80, equivalentLengthFt: 30, connectedItemRefs: ['EXSEG'] },
+      ],
+      { fan: { externalStaticInWg: 0.7, componentLossesInWg: { coil: 0.5 } } },
+    )
+    // Supply TEL = 20 (PLEN) + 60 (MAIN) + 20 (B1) + 20 (T1) = 120 ft (NOT 650 ft!)
+    expect(res.design?.totalEffectiveLengthFt).toBe(120)
+    expect(res.segments.find((s) => s.elementRef === 'MAIN')?.role).toBe('main')
+    expect(res.segments.find((s) => s.elementRef === 'B1')?.cfm).toBe(100)
+    expect(res.segments.find((s) => s.elementRef === 'B2')?.cfm).toBe(100)
+  })
+
+  test('BUG-05..09: Tight port snap, ERV/dehumidifier/transfer-grille, Vec3 rotation, airflowCfm, and ungraded patch safety', () => {
+    const scene = {
+      erv: { id: 'erv', type: 'hvac:equipment', equipmentKind: 'erv-ventilator', position: [0, 0, 0] as const },
+      dehum: { id: 'dehum', type: 'hvac:equipment', equipmentKind: 'dehumidifier-whole-house', position: [5, 0, 0] as const },
+      exDuct: { id: 'exDuct', type: 'hvac:duct-run', system: 'exhaust-duct', shape: 'round', diameter: 6, path: [[0, 0, 0], [0, 0, 3]] as const },
+      exGrille: { id: 'exGrille', type: 'hvac:terminal', terminalKind: 'exhaust-grille', position: [0, 0, 3] as const, airflowCfm: 80 },
+      transfer: { id: 'transfer', type: 'hvac:terminal', terminalKind: 'transfer-grille', position: [10, 0, 10] as const, designCfm: 120 },
+      // Parallel branch 0.40 m away (16" joist bay) must NOT fuse at default 0.15 m tolerance
+      orphanDuct: { id: 'orphanDuct', type: 'hvac:duct-run', system: 'exhaust-duct', shape: 'round', diameter: 6, path: [[0.4, 0, 0], [0.4, 0, 3]] as const },
+      // Native rotated equipment with Vec3 rotation [0, Math.PI/2, 0]
+      rotEq: { id: 'rotEq', type: 'hvac-equipment', equipmentType: 'furnace', position: [20, 0, 0] as const, rotation: [0, Math.PI / 2, 0] as const, width: 0.6, height: 1.4 },
+      rotSeg: { id: 'rotSeg', type: 'duct-segment', system: 'return', shape: 'round', path: [[20, 0.49, 0.3], [20, 0.49, 2.0]] as const }, // missing diameter -> ungraded!
+      rotTerm: { id: 'rotTerm', type: 'duct-terminal', terminalType: 'return-grille', mount: 'floor', position: [20, 0.61, 2.0] as const, rotation: [0, 0, 0] as const, metadata: { manualD: { requiredCfm: 300 } } },
+    }
+    const items = extractSceneDuctNetwork(scene)
+    // transfer-grille excluded; dehumidifier included; ERV accepts exhaust-duct; parallel orphanDuct not connected
+    expect(items.some((i) => i.id === 'transfer')).toBe(false)
+    expect(items.some((i) => i.id === 'dehum')).toBe(true)
+    const sizing = sizeManualDDuctNetwork(items)
+    expect(sizing.segments.find((s) => s.itemId === 'exDuct')?.cfm).toBe(80)
+    expect(sizing.segments.find((s) => s.itemId === 'orphanDuct')).toBeUndefined()
+    // Vec3 rotated native equipment mated its return port at (20, 0.49, +0.3)
+    expect(sizing.segments.find((s) => s.itemId === 'rotSeg')?.cfm).toBe(300)
+
+    // BUG-09: With resizeRound: false on ungraded rotSeg, patch MUST NOT fabricate status: 'ok' or actualDiameterIn: standard
+    const patches = buildDuctResizePatches(scene, sizing, { resizeRound: false })
+    const rotMeta = patches.patches.find((p) => p.id === 'rotSeg')?.data.metadata.manualD as Record<string, unknown>
+    expect(rotMeta.actualDiameterIn).toBeNull()
+    expect(rotMeta.status).toBe('ungraded')
+  })
+
+  test('BUG-10, BUG-11, OPT-01 & OPT-02: Slab perimeter F-factors, finite bounds guards, unoriented skylight solar, and exact rounding', () => {
+    const slab = getAshrae901AssemblyDefaults('slab-on-grade-unheated', '4A')
+    expect(slab.fFactorBtuHrFtF).toBe(0.52)
+
+    const env = calculateEnvelopeAndSolarLoad({
+      climateZone: '4A',
+      coolingDeltaTF: 20,
+      earthDeltaTF: 10,
+      surfaces: [
+        { assemblyClass: 'slab-on-grade-unheated', areaSqft: 2000, exposedPerimeterFt: 180, exposure: 'external-earth' },
+        { assemblyClass: 'fenestration-skylight', areaSqft: 20 }, // horizontal unoriented skylight -> 20 * 0.4 * 250 = 2000 BTU/h solar
+      ],
+    })
+    // Slab conduction uses perimeter F-factor: 0.52 * 180 * 10 = 936 BTU/h (NOT 0.52 * 2000 * 10)
+    expect(env.breakdownByAssembly['slab-on-grade-unheated']?.conductionBtuh).toBe(936)
+    expect(env.breakdownByAssembly['fenestration-skylight']?.solarBtuh).toBe(2000)
+    expect(env.totalEnvelopeBtuh).toBe(Math.round((env.conductionBtuh + env.solarBtuh) * 100) / 100)
+
+    expect(() => calculateEnvelopeAndSolarLoad({ climateZone: '4A', coolingDeltaTF: 20, earthDeltaTF: Number.NaN, surfaces: [] })).toThrow(RangeError)
+    expect(() => calculateEnvelopeAndSolarLoad({ climateZone: '4A', coolingDeltaTF: 20, surfaces: [{ assemblyClass: 'wall-wood-frame', areaSqft: 100, uValueOverride: -0.1 }] })).toThrow(RangeError)
+    expect(() => calculateEnvelopeAndSolarLoad({ climateZone: '4A', coolingDeltaTF: 20, surfaces: [{ assemblyClass: 'fenestration-vertical', areaSqft: 10, shgcOverride: 1.5 }] })).toThrow(RangeError)
+    expect(() => calculateAshrae621Ventilation({ spaces: [{ id: 's', category: 'office', areaSqft: 100, occupants: Number.POSITIVE_INFINITY }] })).toThrow(RangeError)
+  })
+
+  test('BUG-12..14 & OPT-08..09: Closes T5 null-CFM bypass, top-level/duplicate mutation exploits, dead-ended stubs, and polygon edge cases', () => {
+    const suite = createBranchingHvacBenchmarkSuite()
+
+    // BUG-12: T5 exploit setting D-1A = 200 and D-1B = null MUST FAIL both cfm-conservation and terminal-cfm-balance
+    const t5 = suite.find((c) => c.task.id === 'T5')!
+    const t5Cheat = structuredClone(t5.starter)
+    ;(t5Cheat.terminals.find((t) => t.id === 'D-1A') as { requiredCfm: number | null }).requiredCfm = 200
+    ;(t5Cheat.terminals.find((t) => t.id === 'D-1B') as { requiredCfm: number | null }).requiredCfm = null
+    const t5Grade = gradeMechanicalPlanEdit(t5.task, t5.starter, t5Cheat)
+    expect(t5Grade.passed).toBe(false)
+    expect(t5Grade.findings.some((f) => f.check === 'terminal-cfm-balance')).toBe(true)
+    expect(t5Grade.findings.some((f) => f.check === 'cfm-conservation')).toBe(true)
+
+    // BUG-13: Mutating top-level occupancy or duplicating an entity ID is caught without crashing
+    const t4 = suite.find((c) => c.task.id === 'T4')!
+    const t4OccCheat = structuredClone(t4.oracle)
+    ;(t4OccCheat as { occupancy: 'residential' | 'commercial' }).occupancy = 'residential'
+    expect(gradeMechanicalPlanEdit(t4.task, t4.starter, t4OccCheat).mutationGuardPassed).toBe(false)
+
+    const t4DupCheat = structuredClone(t4.oracle)
+    ;(t4DupCheat.terminals as unknown[]).push(structuredClone(t4DupCheat.terminals[0]))
+    const dupGrade = gradeMechanicalPlanEdit(t4.task, t4.starter, t4DupCheat)
+    expect(dupGrade.passed).toBe(false)
+    expect(dupGrade.mutationGuardPassed).toBe(false)
+
+    // BUG-14: Dead-ended RO-4B (0 CFM) on T6 MUST FAIL checkDuctSizingIds
+    const t6 = suite.find((c) => c.task.id === 'T6')!
+    const t6DeadEnd = structuredClone(t6.oracle)
+    ;(t6DeadEnd.terminals.find((t) => t.id === 'D-4B') as { connectedItemRefs: readonly string[] }).connectedItemRefs = ['BR-2']
+    ;(t6DeadEnd.segments.find((s) => s.id === 'RO-4B') as { connectedItemRefs: readonly string[]; diameterIn: number }).connectedItemRefs = ['BR-2']
+    ;(t6DeadEnd.segments.find((s) => s.id === 'RO-4B') as { diameterIn: number }).diameterIn = 24
+    const t6Grade = gradeMechanicalPlanEdit(t6.task, t6.starter, t6DeadEnd)
+    expect(t6Grade.passed).toBe(false)
+    expect(t6Grade.findings.some((f) => f.check === 'duct-sizing' && f.itemId === 'RO-4B')).toBe(true)
+
+    // OPT-08: Degenerate polygon (<3 vertices) returns false; key-order-independent mutation boundary passes
+    expect(pointInBenchmarkPolygon([0, 0], [[0, 0], [10, 0]])).toBe(false)
+    expect(pointInBenchmarkPolygon([0, 5], [[0, 0], [10, 0], [10, 10], [0, 10]])).toBe(true)
+    expect(pointInBenchmarkPolygon([15, 0], [[0, 0], [10, 0], [10, 10], [0, 10]])).toBe(false)
   })
 })

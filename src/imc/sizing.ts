@@ -622,9 +622,12 @@ export function calculateAshrae621Ventilation(params: {
       throw new RangeError(`Space ${space.id} ez must be > 0, got ${ez}`)
     }
     const spec = ASHRAE_62_1_SPACE_VENTILATION_TABLE[space.category]
+    if (space.occupants !== undefined && (!Number.isFinite(space.occupants) || space.occupants < 0)) {
+      throw new RangeError(`Space ${space.id} occupants must be finite and >= 0, got ${space.occupants}`)
+    }
     const occupants =
       space.occupants !== undefined
-        ? Math.max(0, Math.round(space.occupants))
+        ? Math.round(space.occupants)
         : spec.defaultDensityPer1000Sqft > 0 && space.areaSqft > 0
           ? Math.ceil((space.areaSqft * spec.defaultDensityPer1000Sqft) / 1000)
           : 0
@@ -675,8 +678,10 @@ export type EnvelopeAssemblyClass =
   | 'door-glass'
 
 export type EnvelopeAssemblyDefaults = {
-  /** ASHRAE 90.1-2019 prescriptive maximum U-factor, BTU/(h*ft^2*degF). */
+  /** ASHRAE 90.1-2019 prescriptive maximum U-factor, BTU/(h*ft^2*degF) (or perimeter F-factor equivalent for slabs). */
   uValueBtuHrFt2F: number
+  /** ASHRAE 90.1-2019 Table 5.5 perimeter F-factor, BTU/(h*ft*degF), for slab-on-grade assemblies. */
+  fFactorBtuHrFtF?: number
   /** Solar heat gain coefficient (fenestration and glass doors only). */
   shgc?: number
 }
@@ -707,12 +712,18 @@ const ASHRAE_90_1_U_FACTORS: Readonly<Record<EnvelopeAssemblyClass, readonly num
   'roof-above-deck': [0.048, 0.039, 0.039, 0.032, 0.032, 0.032, 0.028],
   'roof-attic': [0.027, 0.027, 0.021, 0.021, 0.021, 0.021, 0.021],
   'roof-metal-building': [0.055, 0.055, 0.044, 0.035, 0.035, 0.031, 0.029],
-  'slab-on-grade-unheated': [0.1, 0.1, 0.1, 0.073, 0.073, 0.054, 0.054],
-  'slab-on-grade-heated': [0.15, 0.15, 0.15, 0.12, 0.12, 0.1, 0.1],
+  // Slab-on-grade uses ASHRAE 90.1 Table 5.5 perimeter F-factors (BTU/(h*ft*degF)); stored below in ASHRAE_90_1_SLAB_F_FACTORS.
+  'slab-on-grade-unheated': [0.73, 0.73, 0.73, 0.52, 0.52, 0.51, 0.51],
+  'slab-on-grade-heated': [1.02, 1.02, 1.02, 0.84, 0.84, 0.68, 0.68],
   'fenestration-vertical': [0.5, 0.5, 0.46, 0.38, 0.38, 0.36, 0.29],
   'fenestration-skylight': [0.75, 0.65, 0.55, 0.5, 0.5, 0.5, 0.5],
   'door-opaque': [0.61, 0.61, 0.61, 0.37, 0.37, 0.37, 0.37],
   'door-glass': [0.5, 0.5, 0.46, 0.38, 0.38, 0.36, 0.29],
+}
+
+const ASHRAE_90_1_SLAB_F_FACTORS: Partial<Readonly<Record<EnvelopeAssemblyClass, readonly number[]>>> = {
+  'slab-on-grade-unheated': [0.73, 0.73, 0.73, 0.52, 0.52, 0.51, 0.51],
+  'slab-on-grade-heated': [1.02, 1.02, 1.02, 0.84, 0.84, 0.68, 0.68],
 }
 
 const ASHRAE_90_1_SHGC: Partial<Readonly<Record<EnvelopeAssemblyClass, readonly number[]>>> = {
@@ -720,6 +731,9 @@ const ASHRAE_90_1_SHGC: Partial<Readonly<Record<EnvelopeAssemblyClass, readonly 
   'fenestration-skylight': [0.35, 0.35, 0.35, 0.4, 0.4, 0.4, 0.45],
   'door-glass': [0.22, 0.22, 0.24, 0.36, 0.38, 0.4, 0.45],
 }
+
+/** Peak horizontal solar irradiance for flat skylights, BTU/(h*ft^2). */
+const HORIZONTAL_SKYLIGHT_SOLAR_PEAK_BTUH_PER_SQFT = 250
 
 const ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT = {
   N: 110,
@@ -734,15 +748,20 @@ const ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT = {
 
 export type SolarOrientationBucket = keyof typeof ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT
 
-/** Resolve ASHRAE 90.1-2019 prescriptive U-factor and SHGC for an assembly class and climate zone. */
+/** Resolve ASHRAE 90.1-2019 prescriptive U-factor (or slab F-factor) and SHGC for an assembly class and climate zone. */
 export function getAshrae901AssemblyDefaults(
   assemblyClass: EnvelopeAssemblyClass,
   climateZone: ClimateZone,
 ): EnvelopeAssemblyDefaults {
   const idx = ASHRAE_90_1_ZONE_INDEX[climateZone]
   const uValueBtuHrFt2F = ASHRAE_90_1_U_FACTORS[assemblyClass][idx]!
+  const fFactorBtuHrFtF = ASHRAE_90_1_SLAB_F_FACTORS[assemblyClass]?.[idx]
   const shgc = ASHRAE_90_1_SHGC[assemblyClass]?.[idx]
-  return shgc === undefined ? { uValueBtuHrFt2F } : { uValueBtuHrFt2F, shgc }
+  return {
+    uValueBtuHrFt2F,
+    ...(fFactorBtuHrFtF !== undefined ? { fFactorBtuHrFtF } : {}),
+    ...(shgc !== undefined ? { shgc } : {}),
+  }
 }
 
 /** Map azimuth degrees (0 = North, 90 = East, 180 = South, 270 = West) to an 8-point solar compass bucket. */
@@ -758,12 +777,14 @@ export function resolveSolarOrientationBucket(orientationDegrees: number): Solar
 export type EnvelopeSurfaceInput = {
   assemblyClass: EnvelopeAssemblyClass
   areaSqft: number
+  /** Exposed slab edge length in linear feet (used with ASHRAE 90.1 Table 5.5 perimeter F-factor for slab-on-grade). */
+  exposedPerimeterFt?: number
   exposure?: 'external' | 'external-earth'
-  /** Optional azimuth in degrees (0 = N, 90 = E, 180 = S, 270 = W) for solar glazing gain. */
+  /** Optional azimuth in degrees (0 = N, 90 = E, 180 = S, 270 = W) for vertical glazing solar gain. */
   orientationDegrees?: number
-  /** Optional override U-factor in BTU/(h*ft^2*degF). */
+  /** Optional override U-factor in BTU/(h*ft^2*degF), or F-factor in BTU/(h*ft*degF) for slab-on-grade. */
   uValueOverride?: number
-  /** Optional override SHGC for fenestration/glass doors. */
+  /** Optional override SHGC (0..1) for fenestration/glass doors. */
   shgcOverride?: number
 }
 
@@ -776,8 +797,9 @@ export type EnvelopeAndSolarLoadResult = {
 }
 
 /**
- * Steady-state ASHRAE 90.1 envelope conduction (`q = U * A * deltaT`) and orientation-aware
- * solar glazing heat gain (`A * SHGC * peakSolarByDirection`).
+ * Steady-state ASHRAE 90.1 envelope conduction (`q = U * A * deltaT`, or `F * P * deltaT`
+ * for slab-on-grade assemblies) and orientation-aware solar glazing heat gain
+ * (`A * SHGC * peakSolarByDirection`, or horizontal peak irradiance for flat skylights).
  */
 export function calculateEnvelopeAndSolarLoad(params: {
   climateZone: ClimateZone
@@ -788,41 +810,90 @@ export function calculateEnvelopeAndSolarLoad(params: {
   if (!Number.isFinite(params.coolingDeltaTF) || params.coolingDeltaTF < 0) {
     throw new RangeError(`coolingDeltaTF must be finite and >= 0, got ${params.coolingDeltaTF}`)
   }
+  if (params.earthDeltaTF !== undefined && !Number.isFinite(params.earthDeltaTF)) {
+    throw new RangeError(`earthDeltaTF must be finite, got ${params.earthDeltaTF}`)
+  }
   const earthDeltaTF = Math.max(0, params.earthDeltaTF ?? 0)
-  let conductionBtuh = 0
-  let solarBtuh = 0
-  const breakdownByAssembly: Record<string, { conductionBtuh: number; solarBtuh: number }> = {}
+  const rawByAssembly = new Map<string, { conductionBtuh: number; solarBtuh: number }>()
 
   for (const surface of params.surfaces) {
     if (!Number.isFinite(surface.areaSqft) || surface.areaSqft < 0) {
       throw new RangeError(`Surface ${surface.assemblyClass} areaSqft must be >= 0, got ${surface.areaSqft}`)
     }
-    if (surface.areaSqft === 0) continue
+    if (
+      surface.exposedPerimeterFt !== undefined &&
+      (!Number.isFinite(surface.exposedPerimeterFt) || surface.exposedPerimeterFt < 0)
+    ) {
+      throw new RangeError(
+        `Surface ${surface.assemblyClass} exposedPerimeterFt must be finite and >= 0, got ${surface.exposedPerimeterFt}`,
+      )
+    }
+    if (
+      surface.uValueOverride !== undefined &&
+      (!Number.isFinite(surface.uValueOverride) || surface.uValueOverride < 0)
+    ) {
+      throw new RangeError(
+        `Surface ${surface.assemblyClass} uValueOverride must be finite and >= 0, got ${surface.uValueOverride}`,
+      )
+    }
+    if (
+      surface.shgcOverride !== undefined &&
+      (!Number.isFinite(surface.shgcOverride) || surface.shgcOverride < 0 || surface.shgcOverride > 1)
+    ) {
+      throw new RangeError(
+        `Surface ${surface.assemblyClass} shgcOverride must be finite in [0, 1], got ${surface.shgcOverride}`,
+      )
+    }
+    if (surface.areaSqft === 0 && (surface.exposedPerimeterFt ?? 0) === 0) continue
 
     const defaults = getAshrae901AssemblyDefaults(surface.assemblyClass, params.climateZone)
-    const uVal = surface.uValueOverride ?? defaults.uValueBtuHrFt2F
-    const shgc = surface.shgcOverride ?? defaults.shgc
+    const isSlab = defaults.fFactorBtuHrFtF !== undefined
     const deltaT = surface.exposure === 'external-earth' ? earthDeltaTF : params.coolingDeltaTF
-    const qCond = uVal * surface.areaSqft * deltaT
 
-    let qSolar = 0
-    if (shgc !== undefined && surface.orientationDegrees !== undefined) {
-      const bucket = resolveSolarOrientationBucket(surface.orientationDegrees)
-      qSolar = surface.areaSqft * shgc * ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT[bucket]
+    let qCond: number
+    if (isSlab) {
+      const fFactor = surface.uValueOverride ?? defaults.fFactorBtuHrFtF!
+      const perimeterFt = surface.exposedPerimeterFt ?? (surface.areaSqft > 0 ? 4 * Math.sqrt(surface.areaSqft) : 0)
+      qCond = fFactor * perimeterFt * deltaT
+    } else {
+      const uVal = surface.uValueOverride ?? defaults.uValueBtuHrFt2F
+      qCond = uVal * surface.areaSqft * deltaT
     }
 
-    conductionBtuh += qCond
-    solarBtuh += qSolar
-    const entry = breakdownByAssembly[surface.assemblyClass] ?? { conductionBtuh: 0, solarBtuh: 0 }
-    entry.conductionBtuh = round2(entry.conductionBtuh + qCond)
-    entry.solarBtuh = round2(entry.solarBtuh + qSolar)
-    breakdownByAssembly[surface.assemblyClass] = entry
+    const shgc = surface.shgcOverride ?? defaults.shgc
+    let qSolar = 0
+    if (shgc !== undefined && surface.areaSqft > 0) {
+      if (surface.assemblyClass === 'fenestration-skylight' && surface.orientationDegrees === undefined) {
+        qSolar = surface.areaSqft * shgc * HORIZONTAL_SKYLIGHT_SOLAR_PEAK_BTUH_PER_SQFT
+      } else if (surface.orientationDegrees !== undefined) {
+        const bucket = resolveSolarOrientationBucket(surface.orientationDegrees)
+        qSolar = surface.areaSqft * shgc * ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT[bucket]
+      }
+    }
+
+    const entry = rawByAssembly.get(surface.assemblyClass) ?? { conductionBtuh: 0, solarBtuh: 0 }
+    entry.conductionBtuh += qCond
+    entry.solarBtuh += qSolar
+    rawByAssembly.set(surface.assemblyClass, entry)
   }
 
+  const breakdownByAssembly: Record<string, { conductionBtuh: number; solarBtuh: number }> = {}
+  let totalConduction = 0
+  let totalSolar = 0
+  for (const [key, entry] of rawByAssembly.entries()) {
+    const cond = round2(entry.conductionBtuh)
+    const sol = round2(entry.solarBtuh)
+    breakdownByAssembly[key] = { conductionBtuh: cond, solarBtuh: sol }
+    totalConduction += cond
+    totalSolar += sol
+  }
+  const roundedConduction = round2(totalConduction)
+  const roundedSolar = round2(totalSolar)
+
   return {
-    conductionBtuh: round2(conductionBtuh),
-    solarBtuh: round2(solarBtuh),
-    totalEnvelopeBtuh: round2(conductionBtuh + solarBtuh),
+    conductionBtuh: roundedConduction,
+    solarBtuh: roundedSolar,
+    totalEnvelopeBtuh: round2(roundedConduction + roundedSolar),
     breakdownByAssembly,
     codeRef: 'ASHRAE 90.1-2019 Tables 5.5-1..7 / ASHRAE Fundamentals',
   }

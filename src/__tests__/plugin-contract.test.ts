@@ -97,7 +97,7 @@ describe('Pascal Plugin API v1 Contract, Zod Round-Trip & E-016 Agent Operations
     expect(duct.path.length).toBe(2)
   })
 
-  test('All 9 E-016 Agent Tools exist, keep system-dependent fields optional, and execute via hvacAgentOperations', () => {
+  test('All 9 registered HVAC Agent Tools exist, keep system-dependent fields optional, and execute via hvacAgentOperations', () => {
     expect(hvacAgentTools.tools.length).toBe(9)
     const names = hvacAgentTools.tools.map((t) => t.name)
     for (const name of names) {

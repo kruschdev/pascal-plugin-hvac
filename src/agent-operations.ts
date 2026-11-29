@@ -654,11 +654,11 @@ export const hvacAgentOperations = {
     }
   } => {
     const source = input.items ? 'explicit' : 'scene'
-    const sceneRecord = asRecord(nodes) as Record<string, never>
+    const sceneRecord = asRecord(nodes)
     const items =
       input.items ??
       extractSceneDuctNetwork(sceneRecord, {
-        toleranceM: input.toleranceM ?? 0.65,
+        toleranceM: input.toleranceM ?? 0.15,
       })
     try {
       const sizing = sizeManualDDuctNetwork(items, {
