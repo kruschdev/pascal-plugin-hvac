@@ -55,6 +55,28 @@ const DuctMaterial = z.enum([
   'pvc-condensate',
 ])
 const DuctShape = z.enum(['rectangular', 'round'])
+const AirDuctMaterial = z.enum(['galvanized-sheet', 'ductboard', 'flex-r8', 'flex-r6'])
+const NetworkAirflowType = z.enum(['supply', 'return', 'exhaust', 'outside-air', 'unknown'])
+const ExistingSectionSchema = z.union([
+  z.object({ shape: z.literal('round'), diameterIn: z.number().positive() }),
+  z.object({ shape: z.enum(['rectangular', 'oval']), widthIn: z.number().positive(), heightIn: z.number().positive() }),
+])
+const ManualDNetworkItemSchema = z.object({
+  id: z.string().min(1),
+  elementRef: z.string().min(1),
+  kind: z.enum(['segment', 'fitting', 'terminal', 'equipment']),
+  airflowType: NetworkAirflowType.optional(),
+  connectedItemRefs: z.array(z.string()).optional(),
+  requiredCfm: z.number().nullable().optional(),
+  lengthFt: z.number().nonnegative().optional(),
+  equivalentLengthFt: z.number().nonnegative().optional(),
+  material: AirDuctMaterial.optional(),
+  existing: ExistingSectionSchema.optional(),
+})
+const ManualDFanStaticSchema = z.object({
+  externalStaticInWg: z.number().positive(),
+  componentLossesInWg: z.record(z.string(), z.number().nonnegative()).optional(),
+})
 
 export const hvacAgentTools: PluginAgentTools = {
   pluginId: 'krusch:hvac',
@@ -218,6 +240,24 @@ export const hvacAgentTools: PluginAgentTools = {
         codeEdition: z.enum(['IMC-2021', 'UMC-2021']).default('IMC-2021'),
         climateZone: ClimateZone.default('4A'),
         occupancy: z.enum(['residential', 'commercial']).default('residential'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    {
+      name: 'hvac_size_duct_network',
+      title: 'Size and grade a connected duct network with ACCA Manual D ASP/TEL friction rate',
+      description:
+        'Deterministically propagate terminal CFM to equipment, derive ACCA Manual D design friction rate from blower external static pressure (ESP), component losses, and total effective length (TEL) when `fan` is supplied, size every duct segment with material roughness (galvanized, ductboard, R-6/R-8 flex) and occupancy velocity caps, and grade existing round, rectangular, or flat-oval sections. Omit `items` to automatically extract and grade the active Pascal scene ductwork via 3D port coincidence. Never invent CFM or blower static.',
+      runsIn: 'operation',
+      input: {
+        items: z.array(ManualDNetworkItemSchema).optional(),
+        fan: ManualDFanStaticSchema.optional(),
+        occupancy: z.enum(['residential', 'commercial']).default('residential'),
+        defaultMaterial: AirDuctMaterial.default('galvanized-sheet'),
+        frictionRateInWgPer100Ft: z.number().positive().optional(),
+        toleranceM: z.number().nonnegative().default(0.65),
+        includePatches: z.boolean().default(false),
+        metadataKey: z.string().min(1).default('manualD'),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },

@@ -29,6 +29,13 @@ export default function HvacChatCard({ toolName, output, state, actions }: ChatT
   const routedNodeId = typeof data?.nodeId === 'string' ? data.nodeId : null
   const lengthFt = typeof data?.lengthFt === 'number' ? data.lengthFt : null
   const velocityFpm = typeof data?.velocityFpm === 'number' ? data.velocityFpm : null
+  const networkDesign = data?.design as
+    | { availableStaticInWg?: number; totalEffectiveLengthFt?: number; frictionRateInWgPer100Ft?: number }
+    | null
+    | undefined
+  const networkSummary = data?.summary as
+    | { sizedSegments?: number; undersizedCount?: number; oversizedCount?: number }
+    | undefined
 
   return (
     <div
@@ -55,6 +62,27 @@ export default function HvacChatCard({ toolName, output, state, actions }: ChatT
           {autoTons !== null && (
             <div>
               <strong>Sized System:</strong> {autoTons} Ton{autoCfm !== null ? ` · ${autoCfm} CFM` : ''}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Summary for hvac_size_duct_network */}
+      {networkSummary && typeof networkSummary.sizedSegments === 'number' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
+          <div>
+            <strong>Manual D Network:</strong> {networkSummary.sizedSegments} sized segment(s)
+            {typeof networkSummary.undersizedCount === 'number' && networkSummary.undersizedCount > 0
+              ? ` · ${networkSummary.undersizedCount} undersized`
+              : ''}
+            {typeof networkSummary.oversizedCount === 'number' && networkSummary.oversizedCount > 0
+              ? ` · ${networkSummary.oversizedCount} oversized`
+              : ''}
+          </div>
+          {networkDesign && typeof networkDesign.frictionRateInWgPer100Ft === 'number' && (
+            <div>
+              <strong>Fan Static:</strong> ASP {networkDesign.availableStaticInWg} in. w.g. · TEL{' '}
+              {networkDesign.totalEffectiveLengthFt} ft · FR {networkDesign.frictionRateInWgPer100Ft} in. w.g./100 ft
             </div>
           )}
         </div>

@@ -1,6 +1,6 @@
 # Agent Tools & Operations Reference (`E-016` / `E-018`)
 
-All 8 tools are declared as pure Zod v4 schemas in `@kruschdev/pascal-plugin-hvac/agent-tools` and executed deterministically by `@kruschdev/pascal-plugin-hvac/agent-operations`.
+All 9 tools are declared as pure Zod v4 schemas in `@kruschdev/pascal-plugin-hvac/agent-tools` and executed deterministically by `@kruschdev/pascal-plugin-hvac/agent-operations`.
 
 | Tool Name | Mutation | Purpose |
 |---|---|---|
@@ -12,6 +12,7 @@ All 8 tools are declared as pure Zod v4 schemas in `@kruschdev/pascal-plugin-hva
 | `hvac_calculate_loads` | Read-only | Compute room-by-room ACCA Manual J loads, Manual S equipment sizing, ASHRAE 62.2 ventilation, IECC insulation takeoff, furnace gas load, and Electrical power coordination rows. |
 | `hvac_generate_schedule` | Read-only | Generate full Manual J schedule, duct summary, framing clearance table, priced BOM (with configurable labor rate, markup %, tax %, and IECC insulation toggle), plus CSV exports. |
 | `hvac_audit_imc` | Read-only | Run the per-level IMC/UMC, ACCA Manual D, IECC R403.3.1, NEC 110.26(E), NEC 440.14, and Trade-Priority audit. |
+| `hvac_size_duct_network` | Read-only | Deterministically propagate terminal CFM to equipment, derive ACCA Manual D friction rate from blower ESP, component losses, and TEL (`ASP * 100 / TEL`), size segments with material roughness (galvanized, ductboard, R-6/R-8 flex) and occupancy velocity caps, and grade existing round, rectangular, or flat-oval sections. Omit `items` to extract and grade the active Pascal scene automatically via 3D port coincidence. |
 
 ## Schema Design Note
 

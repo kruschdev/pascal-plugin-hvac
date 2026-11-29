@@ -13,6 +13,10 @@ I ported and upgraded the climate-zone load engine to support all 14 ASHRAE clim
 - **Friction Target**: `0.10 in. wg / 100 ft` equal-friction target (`<= 1.15x` tolerance) using the ASHRAE / Manual D Darcy-Weisbach fit (`0.109136 * Q^1.9 / d^5.02 * roughMult`) with roughness multipliers of `1.0` for galvanized sheet metal, `1.35` for fiberglass ductboard, and `1.65` for R-6/R-8 flexible duct.
 - **Huebscher Rectangular Equivalent Diameter**:
   - `Deq = 1.30 * (width * height)^0.625 / (width + height)^0.25`
+- **ASHRAE Flat-Oval Equivalent Diameter** (`flatOvalEquivalentDiameterIn`):
+  - `Deq = 1.55 * A^0.625 / P^0.25` where `A = pi * b^2 / 4 + b * (a - b)` and `P = pi * b + 2 * (a - b)` (`a >= b`, order-independent).
+- **Fan-Static ASP / TEL Friction-Rate Solver & Connected Network Sizer** (`src/imc/duct-network.ts`, `hvac_size_duct_network`):
+  - Derives `ASP = externalStaticInWg - sum(componentLossesInWg)`, computes `TEL = longestSupplyEffectiveLengthFt + longestReturnEffectiveLengthFt` (measured duct length plus fitting equivalent lengths), and computes `FR = ASP * 100 / TEL` with warnings outside the `0.06` to `0.18 in. wg / 100 ft` Manual D wedge. Propagates terminal CFM to equipment via 3D port-coincidence or explicit adjacency, infers `main`/`branch`/`runout` roles, applies material roughness (`1.0` galvanized, `1.35` ductboard, `1.65` R-6/R-8 flex), and grades existing round, rectangular, or flat-oval sections (`ok`, `undersized`, `oversized`).
 - **Velocity Caps (ACCA Manual D, `MAX_DUCT_VELOCITY_FPM`)**:
   - Residential supply trunk: `<= 900 FPM` (branch `<= 700 FPM`)
   - Residential return trunk: `<= 700 FPM` (branch `<= 600 FPM`)
@@ -27,15 +31,17 @@ I ported and upgraded the climate-zone load engine to support all 14 ASHRAE clim
 - **A2L & Legacy Refrigerants**: Supports `R-454B` (default A2L), `R-32`, and `R-410A`. Liquid/suction copper tubing scales per `REFRIGERANT_LINESET_TABLE`: `3/8" / 3/4"` (`<= 3.0 ton`), `3/8" / 7/8"` (`<= 4.0 ton`), `3/8" / 1-1/8"` (`<= 5.0 ton`), `1/2" / 1-3/8"` (`<= 10.0 ton`), and `5/8" / 1-5/8"` (`<= 20.0 ton`).
 - **Thermostat Wiring**: Recommends `18/8` thermostat cable for split heat pump systems and `18/5` for split gas furnace + AC systems.
 
-## ASHRAE 62.2 Whole-Building Ventilation
+## ASHRAE 62.2 Residential & ASHRAE 62.1 Commercial Ventilation
 
-- **Continuous Fresh Air**: `Q_fan = 0.03 * Area_sqft + 7.5 * (Bedrooms + 1)` CFM (rounded up in `5 CFM` increments, minimum `30 CFM`).
-- **Local Exhaust**: `50 CFM` minimum per bathroom per IMC Table 403.3.1.1 (`calculateAshrae622Ventilation`; auto-populate installs `80 CFM` ultra-quiet bath exhaust fans) and `100 CFM` minimum kitchen exhaust (auto-populate installs `250 CFM` smooth rigid metallic range hoods per IMC 505.4).
+- **Residential Continuous Fresh Air (ASHRAE 62.2)**: `Q_fan = 0.03 * Area_sqft + 7.5 * (Bedrooms + 1)` CFM (rounded up in `5 CFM` increments, minimum `30 CFM`).
+- **Residential Local Exhaust**: `50 CFM` minimum per bathroom per IMC Table 403.3.1.1 (`calculateAshrae622Ventilation`; auto-populate installs `80 CFM` ultra-quiet bath exhaust fans) and `100 CFM` minimum kitchen exhaust (auto-populate installs `250 CFM` smooth rigid metallic range hoods per IMC 505.4).
+- **Commercial Breathing-Zone Procedure (ASHRAE 62.1-2022 Table 6-1, `calculateAshrae621Ventilation`)**: Computes `Vbz = Rp * Pz + Ra * Az` and `Voz = Vbz / Ez` (default `Ez = 0.8`) across 10 standard commercial space categories (`office`, `conference`, `retail`, `classroom`, `dining`, `lobby`, `gym`, `warehouse`, `corridor`, `storage`) with Table 6-1 occupant density defaults.
 
 ## IECC Building Envelope & Duct Insulation
 
 - **Unconditioned Attic Ducts (`IECC R403.3.1`)**: Enforces `>= R-8` insulation for supply and return ductwork whenever any horizontal duct segment or `>= 30%` of total duct path length runs in the unconditioned attic (`segmentMidY >= levelH + 0.05`).
 - **Envelope Takeoff**: Computes wall batt rolls (`R-13` to `R-21`), attic blown-in cellulose bags (`R-30` to `R-60`, scoped to the elevation-sorted top conditioned floor footprint), rim-joist closed-cell spray foam kits, expanding air-seal foam cans, and acoustic caulk tubes for optional inclusion in the Priced BOM.
+- **ASHRAE 90.1-2019 Prescriptive Envelope & Orientation Solar Load (`getAshrae901AssemblyDefaults`, `calculateEnvelopeAndSolarLoad`)**: Provides code-minimum U-factors and SHGC across 14 envelope assembly classes and all 14 climate zones (`1A` through `7`), steady-state conduction (`U * A * deltaT`, clamping cool earth deltaT to `0`), and 8-compass orientation-aware solar glazing gain (`N`, `NE`, `E`, `SE`, `S`, `SW`, `W`, `NW`).
 
 ## Live IMC / UMC / NEC Audit Rules (`src/imc/audit.ts`)
 

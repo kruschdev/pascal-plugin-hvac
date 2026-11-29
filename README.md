@@ -4,14 +4,14 @@
 [![Pascal Plugin API v1](https://img.shields.io/badge/Pascal_Plugin_API-v1-38bdf8.svg)](https://github.com/pascalorg/editor)
 [![Kernel](https://img.shields.io/badge/Kernel-%40kruschdev%2Fpascal--mep--kernel-a78bfa.svg)](https://github.com/kruschdev/pascal-mep-kernel)
 [![3D CAD Models](https://img.shields.io/badge/MIT_3D_CAD_Models-42_.glb-10b981.svg)](./docs/CAD-CATALOG.md)
-[![IMC Tests](https://img.shields.io/badge/Tests-95%2F95_Passing-22c55e.svg)](./src/__tests__)
+[![IMC Tests](https://img.shields.io/badge/Tests-106%2F106_Passing-22c55e.svg)](./src/__tests__)
 
-An open-source, MIT-licensed **Residential and Light-Commercial IMC / UMC / ACCA Manual J-D-S / ASHRAE 62.2 / IECC HVAC** plugin for [Pascal Editor](https://github.com/pascalorg/editor).
+An open-source, MIT-licensed **Residential and Light-Commercial IMC / UMC / ACCA Manual J-D-S / ASHRAE 62.1-62.2 / ASHRAE 90.1 / IECC HVAC** plugin for [Pascal Editor](https://github.com/pascalorg/editor).
 
 I built `@kruschdev/pascal-plugin-hvac` on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) to complete the 4-trade MEP stack inside Pascal Editor alongside Structural (Priority #1), Plumbing (Priority #2), and Electrical (Priority #4). Every calculation runs deterministically in TypeScript with zero cloud dependencies, zero global CSS, and strict runtime boundary isolation across all 6 subpath exports.
 
 > [!NOTE]
-> **Verification Status:** Verified with `95 / 95` deterministic unit tests (`1,669` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`222 / 246` zero-error, `0` crashes, `0/0/0/0` errors on two-story Aymeric House with automatic West 4-Ton + East 2-Ton dual-wing zoning and zero courtyard ducts).
+> **Verification Status:** Verified with `106 / 106` deterministic unit tests (`1,773` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`222 / 246` zero-error, `0` crashes, `0/0/0/0` errors on two-story Aymeric House with automatic West 4-Ton + East 2-Ton dual-wing zoning and zero courtyard ducts).
 
 ## 4-Trade Coordinated Cutaway (Shared `@kruschdev/pascal-mep-kernel`)
 
@@ -71,9 +71,9 @@ bun add @kruschdev/pascal-plugin-hvac
 |---|---|---|
 | `@kruschdev/pascal-plugin-hvac` | Full Pascal Editor plugin, left-rail panel, 6-tab schedule view, inspector card, chat cards | Browser + `@pascal-app/editor` |
 | `@kruschdev/pascal-plugin-hvac/render` | Read-only 3D/2D node renderer manifest (`hvacRenderPlugin`) | Zero `@pascal-app/editor` or `next` |
-| `@kruschdev/pascal-plugin-hvac/imc` | Pure Manual J/D/S, ASHRAE 62.2, IECC, routing, audit, schedule, and BOM engine | Zero React, Three.js, or `@pascal-app/*` |
+| `@kruschdev/pascal-plugin-hvac/imc` | Pure Manual J/D/S, ASP/TEL duct network solver, ASHRAE 62.1/62.2/90.1, IECC, T1-T6 edit benchmark, routing, audit, schedule, and BOM engine | Zero React, Three.js, or `@pascal-app/*` |
 | `@kruschdev/pascal-plugin-hvac/cad` | 42 procedural MIT Three.js CAD builders + cutaway model | Zero React or `@pascal-app/*` |
-| `@kruschdev/pascal-plugin-hvac/agent-tools` | 8 Zod tool declarations for Pascal AI Chat & MCP | Zero React, Three.js, or `@pascal-app/editor` |
+| `@kruschdev/pascal-plugin-hvac/agent-tools` | 9 Zod tool declarations for Pascal AI Chat & MCP | Zero React, Three.js, or `@pascal-app/editor` |
 | `@kruschdev/pascal-plugin-hvac/agent-operations` | Pure scene operations returning `{ result, changes }` | Zero React, Three.js, or `@pascal-app/editor` |
 
 ## Host Registration Example
@@ -99,9 +99,9 @@ registerPluginChatExtension(hvacChatExtension)
 | Guide | What It Covers |
 |---|---|
 | **[Architecture & Trade Priority](./docs/ARCHITECTURE.md)** | System diagram, 6 entrypoint boundary gates, 4 `hvac:*` node kinds, Priority #3 routing, and 3D cutaway pipeline |
-| **[IMC / ACCA / IECC Engineering Reference](./docs/IMC-REFERENCE.md)** | Manual J (14 ASHRAE zones), Manual D equal-friction + Huebscher `Deq`, Manual S A2L linesets, ASHRAE 62.2 ERV, IECC insulation, and audit rules |
+| **[IMC / ACCA / IECC Engineering Reference](./docs/IMC-REFERENCE.md)** | Manual J (14 ASHRAE zones), Manual D equal-friction + Huebscher & flat-oval `Deq` + ASP/TEL solver, Manual S A2L linesets, ASHRAE 62.1/62.2, ASHRAE 90.1 envelope/solar, IECC insulation, and audit rules |
 | **[42-Model MIT 3D CAD Catalog](./docs/CAD-CATALOG.md)** | Full inventory of all 42 `.glb` models across 6 categories, code references, and programmatic `./cad` usage |
-| **[Agent Tools & Operations Reference (`E-016`)](./docs/AGENT-TOOLS.md)** | All 8 pure Zod agent tools and headless scene operations for MCP servers and Pascal AI Chat |
+| **[Agent Tools & Operations Reference (`E-016`)](./docs/AGENT-TOOLS.md)** | All 9 pure Zod agent tools and headless scene operations for MCP servers and Pascal AI Chat |
 | **[Media Kit & Launch Copy](./docs/MEDIA-KIT.md)** | Social preview (`1280 x 640`), HD narrated walkthrough video, high-res screenshots, CAD contact sheet, and launch copy |
 | **[Walkthrough Voiceover Script](./docs/WALKTHROUGH-SCRIPT.md)** | Timed `87.0s` narration beat sheet and one-command Gemini TTS (`gemini-3.8-flash-tts`) + `ffmpeg` muxing script (`scripts/add-voiceover.sh`) |
 
@@ -109,7 +109,7 @@ registerPluginChatExtension(hvacChatExtension)
 
 ```bash
 bun install
-bun run check              # tsc + 95/95 tests + 5/5 entry boundary gates + ESM build
+bun run check              # tsc + 106/106 tests + 5/5 entry boundary gates + ESM build
 bun run export:cad         # Export all 42 .glb CAD assets into assets/cad/
 bun run render:cad-thumbs  # Re-render all 42 thumbnails + 6x7 contact sheet
 bun run render:cutaway     # Re-render 4-panel 3D Air Handler Cutaway showcase

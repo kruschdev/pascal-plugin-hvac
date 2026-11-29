@@ -30,6 +30,17 @@ import {
   routeHvacDuctRun,
 } from './imc/routing'
 import { type HvacSchedule, buildHvacSchedule, formatHvacScheduleCsv } from './imc/schedule'
+import {
+  type DuctAirMaterial,
+  DuctNetworkSizingError,
+  type DuctResizePatchBatch,
+  type ManualDFanStaticInput,
+  type ManualDNetworkItem,
+  type ManualDNetworkSizingResult,
+  buildDuctResizePatches,
+  extractSceneDuctNetwork,
+  sizeManualDDuctNetwork,
+} from './imc/duct-network'
 import { calculateDuctHydraulics, sizeDuctForCfm } from './imc/sizing'
 import {
   type ClimateZone,
@@ -622,5 +633,49 @@ export const hvacAgentOperations = {
       occupancy: input.occupancy,
     })
     return { result: audit }
+  },
+
+  hvac_size_duct_network: (
+    nodes: SceneNodes,
+    input: {
+      items?: ManualDNetworkItem[]
+      fan?: ManualDFanStaticInput
+      occupancy?: OccupancyType
+      defaultMaterial?: DuctAirMaterial
+      frictionRateInWgPer100Ft?: number
+      toleranceM?: number
+      includePatches?: boolean
+      metadataKey?: string
+    },
+  ): {
+    result: ManualDNetworkSizingResult & {
+      source: 'explicit' | 'scene'
+      patchBatch?: DuctResizePatchBatch
+    }
+  } => {
+    const source = input.items ? 'explicit' : 'scene'
+    const sceneRecord = asRecord(nodes) as Record<string, never>
+    const items =
+      input.items ??
+      extractSceneDuctNetwork(sceneRecord, {
+        toleranceM: input.toleranceM ?? 0.65,
+      })
+    try {
+      const sizing = sizeManualDDuctNetwork(items, {
+        fan: input.fan ?? null,
+        occupancy: input.occupancy ?? 'residential',
+        defaultMaterial: input.defaultMaterial ?? 'galvanized-sheet',
+        frictionRateInWgPer100Ft: input.frictionRateInWgPer100Ft,
+      })
+      const patchBatch = input.includePatches
+        ? buildDuctResizePatches(sceneRecord, sizing, { metadataKey: input.metadataKey ?? 'manualD' })
+        : undefined
+      return { result: { ...sizing, source, ...(patchBatch ? { patchBatch } : {}) } }
+    } catch (error) {
+      if (error instanceof DuctNetworkSizingError) {
+        refuse(error.code, error.message)
+      }
+      throw error
+    }
   },
 } satisfies AgentOperations

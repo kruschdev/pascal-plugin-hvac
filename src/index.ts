@@ -110,6 +110,7 @@ export const hvacChatExtension: PluginChatExtension = {
     hvac_route_duct: () => import('./ui/chat-card'),
     hvac_autopopulate: () => import('./ui/chat-card'),
     hvac_calculate_loads: () => import('./ui/chat-card'),
+    hvac_size_duct_network: () => import('./ui/chat-card'),
   },
   actions: [
     {

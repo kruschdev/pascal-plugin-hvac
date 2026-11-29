@@ -186,6 +186,25 @@ export function rectangularEquivalentDiameterIn(widthIn: number, heightIn: numbe
 }
 
 /**
+ * ASHRAE Fundamentals circular equivalent diameter for a flat-oval duct (inches):
+ * d_e = 1.55 * A^0.625 / P^0.25, where A = pi*b^2/4 + b*(a - b) and P = pi*b + 2*(a - b).
+ * Axis order does not matter (a = major axis, b = minor axis).
+ */
+export function flatOvalEquivalentDiameterIn(majorIn: number, minorIn: number): number {
+  if (!Number.isFinite(majorIn) || majorIn <= 0) {
+    throw new RangeError(`majorIn must be a positive finite number, got ${majorIn}`)
+  }
+  if (!Number.isFinite(minorIn) || minorIn <= 0) {
+    throw new RangeError(`minorIn must be a positive finite number, got ${minorIn}`)
+  }
+  const a = Math.max(majorIn, minorIn)
+  const b = Math.min(majorIn, minorIn)
+  const area = (Math.PI * b * b) / 4 + b * (a - b)
+  const perimeter = Math.PI * b + 2 * (a - b)
+  return round2((1.55 * Math.pow(area, 0.625)) / Math.pow(perimeter, 0.25))
+}
+
+/**
  * Compute air velocity (FPM) and friction loss rate (" wc per 100 ft) using ACCA Manual D / ASHRAE Fundamentals
  * Darcy-Weisbach approximation for standard air (0.075 lb/ft3).
  */
@@ -506,6 +525,306 @@ export function calculateAshrae622Ventilation(params: {
     kitchenExhaustCfm: hasKitchen ? 100 : 0, // 100 CFM intermittent range hood (ASHRAE 62.2)
     recommendedErvCfm: Math.max(70, Math.ceil((continuousFreshAirCfm * 1.25) / 10) * 10),
     codeRef: 'ASHRAE 62.2 / IMC Table 403.3.1.1',
+  }
+}
+
+export type Ashrae621SpaceCategory =
+  | 'office'
+  | 'conference'
+  | 'retail'
+  | 'classroom'
+  | 'dining'
+  | 'lobby'
+  | 'gym'
+  | 'warehouse'
+  | 'corridor'
+  | 'storage'
+
+export type Ashrae621RateSpec = {
+  /** People outdoor air rate (CFM/person), ASHRAE 62.1 Table 6-1. */
+  rpCfmPerPerson: number
+  /** Area outdoor air rate (CFM/sq ft), ASHRAE 62.1 Table 6-1. */
+  raCfmPerSqft: number
+  /** Default occupant density (people per 1,000 sq ft), ASHRAE 62.1 Table 6-1. */
+  defaultDensityPer1000Sqft: number
+}
+
+export const ASHRAE_62_1_SPACE_VENTILATION_TABLE: Readonly<Record<Ashrae621SpaceCategory, Ashrae621RateSpec>> = {
+  office: { rpCfmPerPerson: 5, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 5 },
+  conference: { rpCfmPerPerson: 5, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 50 },
+  retail: { rpCfmPerPerson: 7.5, raCfmPerSqft: 0.12, defaultDensityPer1000Sqft: 15 },
+  classroom: { rpCfmPerPerson: 10, raCfmPerSqft: 0.12, defaultDensityPer1000Sqft: 35 },
+  dining: { rpCfmPerPerson: 7.5, raCfmPerSqft: 0.18, defaultDensityPer1000Sqft: 70 },
+  lobby: { rpCfmPerPerson: 5, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 10 },
+  gym: { rpCfmPerPerson: 20, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 7 },
+  warehouse: { rpCfmPerPerson: 10, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 0 },
+  corridor: { rpCfmPerPerson: 0, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 0 },
+  storage: { rpCfmPerPerson: 0, raCfmPerSqft: 0.12, defaultDensityPer1000Sqft: 0 },
+}
+
+export type Ashrae621SpaceInput = {
+  id: string
+  name?: string
+  category: Ashrae621SpaceCategory
+  areaSqft: number
+  /** Optional explicit occupant count Pz; defaults to ceil(areaSqft * density / 1000). */
+  occupants?: number
+  /** Zone air distribution effectiveness Ez (default 0.8 for ceiling supply of warm/cool air). */
+  ez?: number
+}
+
+export type Ashrae621SpaceResult = {
+  id: string
+  name: string
+  category: Ashrae621SpaceCategory
+  areaSqft: number
+  occupants: number
+  rpCfmPerPerson: number
+  raCfmPerSqft: number
+  ez: number
+  /** Breathing-zone outdoor airflow Vbz = Rp*Pz + Ra*Az (CFM). */
+  vbzCfm: number
+  /** Zone outdoor airflow Voz = Vbz / Ez (CFM). */
+  vozCfm: number
+}
+
+/**
+ * ASHRAE 62.1-2022 Table 6-1 commercial breathing-zone ventilation procedure:
+ *   Vbz = Rp * Pz + Ra * Az
+ *   Voz = Vbz / Ez
+ */
+export function calculateAshrae621Ventilation(params: {
+  spaces: ReadonlyArray<Ashrae621SpaceInput>
+  defaultEz?: number
+}): {
+  spaces: Ashrae621SpaceResult[]
+  totalVbzCfm: number
+  totalVozCfm: number
+  totalOccupants: number
+  codeRef: string
+} {
+  const defaultEz = params.defaultEz ?? 0.8
+  if (!Number.isFinite(defaultEz) || defaultEz <= 0) {
+    throw new RangeError(`defaultEz must be > 0, got ${defaultEz}`)
+  }
+
+  const results: Ashrae621SpaceResult[] = []
+  let totalVbz = 0
+  let totalVoz = 0
+  let totalOccupants = 0
+
+  for (const space of params.spaces) {
+    if (!Number.isFinite(space.areaSqft) || space.areaSqft < 0) {
+      throw new RangeError(`Space ${space.id} areaSqft must be >= 0, got ${space.areaSqft}`)
+    }
+    const ez = space.ez ?? defaultEz
+    if (!Number.isFinite(ez) || ez <= 0) {
+      throw new RangeError(`Space ${space.id} ez must be > 0, got ${ez}`)
+    }
+    const spec = ASHRAE_62_1_SPACE_VENTILATION_TABLE[space.category]
+    const occupants =
+      space.occupants !== undefined
+        ? Math.max(0, Math.round(space.occupants))
+        : spec.defaultDensityPer1000Sqft > 0 && space.areaSqft > 0
+          ? Math.ceil((space.areaSqft * spec.defaultDensityPer1000Sqft) / 1000)
+          : 0
+    const vbzCfm = round2(spec.rpCfmPerPerson * occupants + spec.raCfmPerSqft * space.areaSqft)
+    const vozCfm = round2(vbzCfm / ez)
+
+    totalVbz += vbzCfm
+    totalVoz += vozCfm
+    totalOccupants += occupants
+
+    results.push({
+      id: space.id,
+      name: space.name ?? space.id,
+      category: space.category,
+      areaSqft: round2(space.areaSqft),
+      occupants,
+      rpCfmPerPerson: spec.rpCfmPerPerson,
+      raCfmPerSqft: spec.raCfmPerSqft,
+      ez,
+      vbzCfm,
+      vozCfm,
+    })
+  }
+
+  return {
+    spaces: results,
+    totalVbzCfm: round2(totalVbz),
+    totalVozCfm: round2(totalVoz),
+    totalOccupants,
+    codeRef: 'ASHRAE 62.1-2022 Table 6-1 / IMC Table 403.3.1.1',
+  }
+}
+
+export type EnvelopeAssemblyClass =
+  | 'wall-mass'
+  | 'wall-steel-frame'
+  | 'wall-wood-frame'
+  | 'wall-metal-building'
+  | 'wall-below-grade'
+  | 'roof-above-deck'
+  | 'roof-attic'
+  | 'roof-metal-building'
+  | 'slab-on-grade-unheated'
+  | 'slab-on-grade-heated'
+  | 'fenestration-vertical'
+  | 'fenestration-skylight'
+  | 'door-opaque'
+  | 'door-glass'
+
+export type EnvelopeAssemblyDefaults = {
+  /** ASHRAE 90.1-2019 prescriptive maximum U-factor, BTU/(h*ft^2*degF). */
+  uValueBtuHrFt2F: number
+  /** Solar heat gain coefficient (fenestration and glass doors only). */
+  shgc?: number
+}
+
+const ASHRAE_90_1_ZONE_INDEX: Readonly<Record<ClimateZone, number>> = {
+  '1A': 0,
+  '2A': 1,
+  '2B': 1,
+  '3A': 2,
+  '3B': 2,
+  '3C': 2,
+  '4A': 3,
+  '4B': 3,
+  '4C': 3,
+  '5A': 4,
+  '5B': 4,
+  '6A': 5,
+  '6B': 5,
+  '7': 6,
+}
+
+const ASHRAE_90_1_U_FACTORS: Readonly<Record<EnvelopeAssemblyClass, readonly number[]>> = {
+  'wall-mass': [0.58, 0.151, 0.123, 0.104, 0.09, 0.08, 0.071],
+  'wall-steel-frame': [0.124, 0.084, 0.084, 0.064, 0.064, 0.064, 0.052],
+  'wall-wood-frame': [0.089, 0.089, 0.064, 0.064, 0.051, 0.051, 0.051],
+  'wall-metal-building': [0.079, 0.079, 0.079, 0.052, 0.052, 0.052, 0.052],
+  'wall-below-grade': [0.119, 0.119, 0.119, 0.092, 0.092, 0.075, 0.075],
+  'roof-above-deck': [0.048, 0.039, 0.039, 0.032, 0.032, 0.032, 0.028],
+  'roof-attic': [0.027, 0.027, 0.021, 0.021, 0.021, 0.021, 0.021],
+  'roof-metal-building': [0.055, 0.055, 0.044, 0.035, 0.035, 0.031, 0.029],
+  'slab-on-grade-unheated': [0.1, 0.1, 0.1, 0.073, 0.073, 0.054, 0.054],
+  'slab-on-grade-heated': [0.15, 0.15, 0.15, 0.12, 0.12, 0.1, 0.1],
+  'fenestration-vertical': [0.5, 0.5, 0.46, 0.38, 0.38, 0.36, 0.29],
+  'fenestration-skylight': [0.75, 0.65, 0.55, 0.5, 0.5, 0.5, 0.5],
+  'door-opaque': [0.61, 0.61, 0.61, 0.37, 0.37, 0.37, 0.37],
+  'door-glass': [0.5, 0.5, 0.46, 0.38, 0.38, 0.36, 0.29],
+}
+
+const ASHRAE_90_1_SHGC: Partial<Readonly<Record<EnvelopeAssemblyClass, readonly number[]>>> = {
+  'fenestration-vertical': [0.22, 0.22, 0.24, 0.36, 0.38, 0.4, 0.45],
+  'fenestration-skylight': [0.35, 0.35, 0.35, 0.4, 0.4, 0.4, 0.45],
+  'door-glass': [0.22, 0.22, 0.24, 0.36, 0.38, 0.4, 0.45],
+}
+
+const ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT = {
+  N: 110,
+  NE: 165,
+  E: 235,
+  SE: 200,
+  S: 180,
+  SW: 200,
+  W: 235,
+  NW: 165,
+} as const
+
+export type SolarOrientationBucket = keyof typeof ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT
+
+/** Resolve ASHRAE 90.1-2019 prescriptive U-factor and SHGC for an assembly class and climate zone. */
+export function getAshrae901AssemblyDefaults(
+  assemblyClass: EnvelopeAssemblyClass,
+  climateZone: ClimateZone,
+): EnvelopeAssemblyDefaults {
+  const idx = ASHRAE_90_1_ZONE_INDEX[climateZone]
+  const uValueBtuHrFt2F = ASHRAE_90_1_U_FACTORS[assemblyClass][idx]!
+  const shgc = ASHRAE_90_1_SHGC[assemblyClass]?.[idx]
+  return shgc === undefined ? { uValueBtuHrFt2F } : { uValueBtuHrFt2F, shgc }
+}
+
+/** Map azimuth degrees (0 = North, 90 = East, 180 = South, 270 = West) to an 8-point solar compass bucket. */
+export function resolveSolarOrientationBucket(orientationDegrees: number): SolarOrientationBucket {
+  if (!Number.isFinite(orientationDegrees)) {
+    throw new RangeError(`orientationDegrees must be finite, got ${orientationDegrees}`)
+  }
+  const buckets: readonly SolarOrientationBucket[] = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
+  const normalized = ((orientationDegrees % 360) + 360) % 360
+  return buckets[Math.round(normalized / 45) % buckets.length]!
+}
+
+export type EnvelopeSurfaceInput = {
+  assemblyClass: EnvelopeAssemblyClass
+  areaSqft: number
+  exposure?: 'external' | 'external-earth'
+  /** Optional azimuth in degrees (0 = N, 90 = E, 180 = S, 270 = W) for solar glazing gain. */
+  orientationDegrees?: number
+  /** Optional override U-factor in BTU/(h*ft^2*degF). */
+  uValueOverride?: number
+  /** Optional override SHGC for fenestration/glass doors. */
+  shgcOverride?: number
+}
+
+export type EnvelopeAndSolarLoadResult = {
+  conductionBtuh: number
+  solarBtuh: number
+  totalEnvelopeBtuh: number
+  breakdownByAssembly: Record<string, { conductionBtuh: number; solarBtuh: number }>
+  codeRef: string
+}
+
+/**
+ * Steady-state ASHRAE 90.1 envelope conduction (`q = U * A * deltaT`) and orientation-aware
+ * solar glazing heat gain (`A * SHGC * peakSolarByDirection`).
+ */
+export function calculateEnvelopeAndSolarLoad(params: {
+  climateZone: ClimateZone
+  coolingDeltaTF: number
+  earthDeltaTF?: number
+  surfaces: ReadonlyArray<EnvelopeSurfaceInput>
+}): EnvelopeAndSolarLoadResult {
+  if (!Number.isFinite(params.coolingDeltaTF) || params.coolingDeltaTF < 0) {
+    throw new RangeError(`coolingDeltaTF must be finite and >= 0, got ${params.coolingDeltaTF}`)
+  }
+  const earthDeltaTF = Math.max(0, params.earthDeltaTF ?? 0)
+  let conductionBtuh = 0
+  let solarBtuh = 0
+  const breakdownByAssembly: Record<string, { conductionBtuh: number; solarBtuh: number }> = {}
+
+  for (const surface of params.surfaces) {
+    if (!Number.isFinite(surface.areaSqft) || surface.areaSqft < 0) {
+      throw new RangeError(`Surface ${surface.assemblyClass} areaSqft must be >= 0, got ${surface.areaSqft}`)
+    }
+    if (surface.areaSqft === 0) continue
+
+    const defaults = getAshrae901AssemblyDefaults(surface.assemblyClass, params.climateZone)
+    const uVal = surface.uValueOverride ?? defaults.uValueBtuHrFt2F
+    const shgc = surface.shgcOverride ?? defaults.shgc
+    const deltaT = surface.exposure === 'external-earth' ? earthDeltaTF : params.coolingDeltaTF
+    const qCond = uVal * surface.areaSqft * deltaT
+
+    let qSolar = 0
+    if (shgc !== undefined && surface.orientationDegrees !== undefined) {
+      const bucket = resolveSolarOrientationBucket(surface.orientationDegrees)
+      qSolar = surface.areaSqft * shgc * ORIENTATION_SOLAR_PEAK_BTUH_PER_SQFT[bucket]
+    }
+
+    conductionBtuh += qCond
+    solarBtuh += qSolar
+    const entry = breakdownByAssembly[surface.assemblyClass] ?? { conductionBtuh: 0, solarBtuh: 0 }
+    entry.conductionBtuh = round2(entry.conductionBtuh + qCond)
+    entry.solarBtuh = round2(entry.solarBtuh + qSolar)
+    breakdownByAssembly[surface.assemblyClass] = entry
+  }
+
+  return {
+    conductionBtuh: round2(conductionBtuh),
+    solarBtuh: round2(solarBtuh),
+    totalEnvelopeBtuh: round2(conductionBtuh + solarBtuh),
+    breakdownByAssembly,
+    codeRef: 'ASHRAE 90.1-2019 Tables 5.5-1..7 / ASHRAE Fundamentals',
   }
 }
 
