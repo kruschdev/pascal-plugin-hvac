@@ -146,10 +146,12 @@ describe('ACCA Manual D ASP/TEL Friction-Rate Solver, Flat-Oval De & Connected D
   test('Detects dangling refs, missing CFM, disconnected terminals, mixed systems, and out-of-wedge friction rate', () => {
     const res = sizeManualDDuctNetwork(
       [
-        { id: 'eq', elementRef: 'EQ', kind: 'equipment', airflowType: 'unknown', connectedItemRefs: ['SHARED'] },
+        { id: 'eq', elementRef: 'EQ', kind: 'equipment', airflowType: 'unknown', connectedItemRefs: ['SHARED', 'LONG-SUP'] },
         { id: 'shared', elementRef: 'SHARED', kind: 'segment', airflowType: 'unknown', lengthFt: 300, connectedItemRefs: ['EQ', 'S1', 'R1', 'GHOST'] },
         { id: 's1', elementRef: 'S1', kind: 'terminal', airflowType: 'supply', requiredCfm: 120, connectedItemRefs: ['SHARED'] },
         { id: 'r1', elementRef: 'R1', kind: 'terminal', airflowType: 'return', requiredCfm: 120, connectedItemRefs: ['SHARED'] },
+        { id: 'long', elementRef: 'LONG-SUP', kind: 'segment', airflowType: 'supply', lengthFt: 300, connectedItemRefs: ['EQ', 'S4'] },
+        { id: 's4', elementRef: 'S4', kind: 'terminal', airflowType: 'supply', requiredCfm: 100, connectedItemRefs: ['LONG-SUP'] },
         { id: 's2', elementRef: 'S2', kind: 'terminal', airflowType: 'supply', requiredCfm: null, connectedItemRefs: [] },
         { id: 's3', elementRef: 'S3', kind: 'terminal', airflowType: 'supply', requiredCfm: 100, connectedItemRefs: [] },
       ],
@@ -162,6 +164,8 @@ describe('ACCA Manual D ASP/TEL Friction-Rate Solver, Flat-Oval De & Connected D
     expect(codes.has('missing-required-cfm')).toBe(true)
     expect(codes.has('no-equipment-path')).toBe(true)
     expect(codes.has('friction-rate-out-of-range')).toBe(true)
+    // Mixed-system SHARED path is excluded from TEL; only clean LONG-SUP (300 ft) counts -> 0.15 * 100 / 300 = 0.05
+    expect(res.design!.totalEffectiveLengthFt).toBe(300)
     expect(res.design!.frictionRateInWgPer100Ft).toBeLessThan(MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.min)
 
     expect(() =>
@@ -599,5 +603,100 @@ describe('Round 3 Carbon Audit Regressions (BUG-01..14, OPT-01..09, CON-01..06)'
     expect(pointInBenchmarkPolygon([0, 0], [[0, 0], [10, 0]])).toBe(false)
     expect(pointInBenchmarkPolygon([0, 5], [[0, 0], [10, 0], [10, 10], [0, 10]])).toBe(true)
     expect(pointInBenchmarkPolygon([15, 0], [[0, 0], [10, 0], [10, 10], [0, 10]])).toBe(false)
+  })
+})
+
+describe('Round 4 Deep Adversarial Audit Regressions (R4-BUG-01..06, R4-OPT-01..02, R4-CON-01..02)', () => {
+  test('R4-BUG-01..05 & R4-OPT-01 & R4-CON-01: Per-equipment TEL isolation, malformed scene safety, fractional-CFM idempotency, and tiny tolerance grid', () => {
+    // R4-BUG-01: Explicit items + includePatches: true must NOT generate bogus scene patches
+    const explicitOp = hvacAgentOperations.hvac_size_duct_network({} as never, {
+      includePatches: true,
+      items: [
+        { id: 'eq1', elementRef: 'EQ1', kind: 'equipment', airflowType: 'unknown', connectedItemRefs: ['S1'] },
+        { id: 's1', elementRef: 'S1', kind: 'segment', airflowType: 'supply', lengthFt: 20, connectedItemRefs: ['EQ1', 'T1'] },
+        { id: 't1', elementRef: 'T1', kind: 'terminal', airflowType: 'supply', requiredCfm: 100, connectedItemRefs: ['S1'] },
+      ],
+    })
+    expect(explicitOp.result.patchBatch).toBeUndefined()
+
+    // R4-BUG-02: Dual-wing AHUs never combine Wing 1 supply with Wing 2 return; 0-path fan returns design: null cleanly
+    const dualWing = sizeManualDDuctNetwork(
+      [
+        { id: 'ahu1', elementRef: 'AHU-1', kind: 'equipment', airflowType: 'unknown', connectedItemRefs: ['SUP-1', 'RET-1'] },
+        { id: 'sup1', elementRef: 'SUP-1', kind: 'segment', airflowType: 'supply', lengthFt: 100, connectedItemRefs: ['AHU-1', 'TS1'] },
+        { id: 'ret1', elementRef: 'RET-1', kind: 'segment', airflowType: 'return', lengthFt: 40, connectedItemRefs: ['AHU-1', 'TR1'] },
+        { id: 'ts1', elementRef: 'TS1', kind: 'terminal', airflowType: 'supply', requiredCfm: 150, connectedItemRefs: ['SUP-1'] },
+        { id: 'tr1', elementRef: 'TR1', kind: 'terminal', airflowType: 'return', requiredCfm: 150, connectedItemRefs: ['RET-1'] },
+        { id: 'ahu2', elementRef: 'AHU-2', kind: 'equipment', airflowType: 'unknown', connectedItemRefs: ['SUP-2', 'RET-2'] },
+        { id: 'sup2', elementRef: 'SUP-2', kind: 'segment', airflowType: 'supply', lengthFt: 50, connectedItemRefs: ['AHU-2', 'TS2'] },
+        { id: 'ret2', elementRef: 'RET-2', kind: 'segment', airflowType: 'return', lengthFt: 80, connectedItemRefs: ['AHU-2', 'TR2'] },
+        { id: 'ts2', elementRef: 'TS2', kind: 'terminal', airflowType: 'supply', requiredCfm: 150, connectedItemRefs: ['SUP-2'] },
+        { id: 'tr2', elementRef: 'TR2', kind: 'terminal', airflowType: 'return', requiredCfm: 150, connectedItemRefs: ['RET-2'] },
+        // R4-CON-01: Unspecified return grille emits info finding rather than silent omission
+        { id: 'tr3', elementRef: 'TR3', kind: 'terminal', airflowType: 'return', requiredCfm: null, connectedItemRefs: [] },
+      ],
+      { fan: { externalStaticInWg: 0.7, componentLossesInWg: { coil: 0.5 } } },
+    )
+    // Wing 1 TEL = 100 + 40 = 140; Wing 2 TEL = 50 + 80 = 130 -> critical TEL is 140 (NOT 100 + 80 = 180!)
+    expect(dualWing.design?.totalEffectiveLengthFt).toBe(140)
+    expect(dualWing.findings.some((f) => f.code === 'missing-required-cfm' && f.severity === 'info' && f.elementRef === 'TR3')).toBe(true)
+
+    const emptyFan = sizeManualDDuctNetwork([], { fan: { externalStaticInWg: 0.7, componentLossesInWg: { coil: 0.5 } } })
+    expect(emptyFan.design).toBeNull()
+
+    // R4-BUG-03: Malformed Infinity/NaN scene nodes do not crash extractSceneDuctNetwork
+    const badScene = {
+      badEq: { id: 'badEq', type: 'hvac-equipment', equipmentType: 'furnace', position: [0, Number.NaN, 0] as const, width: Number.POSITIVE_INFINITY, height: 1.4 },
+      badFit: { id: 'badFit', type: 'duct-fitting', system: 'supply', fittingType: 'elbow', position: [1, 1, 1] as const, rotation: [0, Number.NaN, 0] as const, diameter: Number.POSITIVE_INFINITY },
+      badSeg: { id: 'badSeg', type: 'duct-segment', system: 'supply', shape: 'round', diameter: Number.POSITIVE_INFINITY, path: [[0, 0, 0], [Number.NaN, 0, 0]] as const },
+    }
+    expect(() => extractSceneDuctNetwork(badScene)).not.toThrow()
+
+    // R4-BUG-04: Fractional CFM (>3 decimals) stays 100% idempotent on Pass 2 of buildDuctResizePatches
+    const fracScene: Record<string, Record<string, unknown>> = {
+      eq: { id: 'eq', type: 'hvac-equipment', equipmentType: 'furnace', position: [0, 0, 0], width: 0.6, height: 1.4 },
+      seg: { id: 'seg', type: 'duct-segment', system: 'supply', shape: 'round', diameter: 5, path: [[0, 1.4, 0], [3, 1.4, 0]], metadata: {} },
+      t: { id: 't', type: 'duct-terminal', terminalType: 'supply-register', mount: 'floor', position: [3, 1.52, 0], metadata: { requiredCfm: 100.00049 } },
+    }
+    const p1 = buildDuctResizePatches(fracScene as never, sizeManualDDuctNetwork(extractSceneDuctNetwork(fracScene as never)))
+    expect(p1.patches).toHaveLength(1)
+    fracScene.seg!.diameter = p1.patches[0]!.data.diameter
+    fracScene.seg!.metadata = p1.patches[0]!.data.metadata
+    const p2 = buildDuctResizePatches(fracScene as never, sizeManualDDuctNetwork(extractSceneDuctNetwork(fracScene as never)))
+    expect(p2.patches).toHaveLength(0)
+
+    // R4-OPT-01: Ultra-tiny positive toleranceM (1e-300) does not overflow spatial hash grid
+    const tinyAdj = connectCoincidentDuctPorts(
+      [{ itemRef: 'A', position: [1, 2, 3], airflowType: 'supply' }, { itemRef: 'B', position: [1, 2, 3], airflowType: 'supply' }],
+      { toleranceM: 1e-300 },
+    )
+    expect(tinyAdj.get('A')).toEqual(['B'])
+  })
+
+  test('R4-BUG-06, R4-OPT-02 & R4-CON-02: NaN CFM rejected in benchmark balance, slab U=0 & default earth exposure, ASHRAE 62.1 gym Ra=0.18', () => {
+    const suite = createBranchingHvacBenchmarkSuite()
+    const t5 = suite.find((c) => c.task.id === 'T5')!
+    const nanPlan = structuredClone(t5.oracle)
+    ;(nanPlan.terminals.find((t) => t.id === 'D-1A') as { requiredCfm: number | null }).requiredCfm = Number.NaN
+    const nanFindings = validateBenchmarkPlan(nanPlan, { checkTerminalBalanceSpaceIds: ['SP-1'] })
+    expect(nanFindings.some((f) => f.check === 'terminal-cfm-balance' && f.itemId === 'D-1A')).toBe(true)
+
+    // R4-OPT-02: Slab defaults have uValueBtuHrFt2F === 0 and default exposure to external-earth
+    const slabDef = getAshrae901AssemblyDefaults('slab-on-grade-heated', '1A')
+    expect(slabDef.uValueBtuHrFt2F).toBe(0)
+    expect(slabDef.fFactorBtuHrFtF).toBe(1.02)
+    const slabEnv = calculateEnvelopeAndSolarLoad({
+      climateZone: '4A',
+      coolingDeltaTF: 25,
+      earthDeltaTF: 0,
+      surfaces: [{ assemblyClass: 'slab-on-grade-unheated', areaSqft: 1000, exposedPerimeterFt: 140 }], // exposure omitted -> external-earth -> 0
+    })
+    expect(slabEnv.conductionBtuh).toBe(0)
+
+    // R4-CON-02: ASHRAE 62.1 Table 6-1 gym play area Ra = 0.18, density = 7
+    const gymVent = calculateAshrae621Ventilation({ spaces: [{ id: 'g', category: 'gym', areaSqft: 1000 }] })
+    expect(gymVent.spaces[0]!.occupants).toBe(7)
+    expect(gymVent.spaces[0]!.raCfmPerSqft).toBe(0.18)
+    expect(gymVent.spaces[0]!.vbzCfm).toBe(320) // 20*7 + 0.18*1000 = 140 + 180 = 320
   })
 })

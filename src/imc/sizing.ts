@@ -556,7 +556,7 @@ export const ASHRAE_62_1_SPACE_VENTILATION_TABLE: Readonly<Record<Ashrae621Space
   classroom: { rpCfmPerPerson: 10, raCfmPerSqft: 0.12, defaultDensityPer1000Sqft: 35 },
   dining: { rpCfmPerPerson: 7.5, raCfmPerSqft: 0.18, defaultDensityPer1000Sqft: 70 },
   lobby: { rpCfmPerPerson: 5, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 10 },
-  gym: { rpCfmPerPerson: 20, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 7 },
+  gym: { rpCfmPerPerson: 20, raCfmPerSqft: 0.18, defaultDensityPer1000Sqft: 7 },
   warehouse: { rpCfmPerPerson: 10, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 0 },
   corridor: { rpCfmPerPerson: 0, raCfmPerSqft: 0.06, defaultDensityPer1000Sqft: 0 },
   storage: { rpCfmPerPerson: 0, raCfmPerSqft: 0.12, defaultDensityPer1000Sqft: 0 },
@@ -712,9 +712,10 @@ const ASHRAE_90_1_U_FACTORS: Readonly<Record<EnvelopeAssemblyClass, readonly num
   'roof-above-deck': [0.048, 0.039, 0.039, 0.032, 0.032, 0.032, 0.028],
   'roof-attic': [0.027, 0.027, 0.021, 0.021, 0.021, 0.021, 0.021],
   'roof-metal-building': [0.055, 0.055, 0.044, 0.035, 0.035, 0.031, 0.029],
-  // Slab-on-grade uses ASHRAE 90.1 Table 5.5 perimeter F-factors (BTU/(h*ft*degF)); stored below in ASHRAE_90_1_SLAB_F_FACTORS.
-  'slab-on-grade-unheated': [0.73, 0.73, 0.73, 0.52, 0.52, 0.51, 0.51],
-  'slab-on-grade-heated': [1.02, 1.02, 1.02, 0.84, 0.84, 0.68, 0.68],
+  // Slab-on-grade uses ASHRAE 90.1 Table 5.5 perimeter F-factors (BTU/(h*ft*degF)); areal U-factor is 0 so callers
+  // cannot accidentally multiply linear F-factors by planar floor area. Use `fFactorBtuHrFtF` for slab assemblies.
+  'slab-on-grade-unheated': [0, 0, 0, 0, 0, 0, 0],
+  'slab-on-grade-heated': [0, 0, 0, 0, 0, 0, 0],
   'fenestration-vertical': [0.5, 0.5, 0.46, 0.38, 0.38, 0.36, 0.29],
   'fenestration-skylight': [0.75, 0.65, 0.55, 0.5, 0.5, 0.5, 0.5],
   'door-opaque': [0.61, 0.61, 0.61, 0.37, 0.37, 0.37, 0.37],
@@ -848,7 +849,8 @@ export function calculateEnvelopeAndSolarLoad(params: {
 
     const defaults = getAshrae901AssemblyDefaults(surface.assemblyClass, params.climateZone)
     const isSlab = defaults.fFactorBtuHrFtF !== undefined
-    const deltaT = surface.exposure === 'external-earth' ? earthDeltaTF : params.coolingDeltaTF
+    const exposure = surface.exposure ?? (isSlab ? 'external-earth' : 'external')
+    const deltaT = exposure === 'external-earth' ? earthDeltaTF : params.coolingDeltaTF
 
     let qCond: number
     if (isSlab) {

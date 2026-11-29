@@ -450,6 +450,13 @@ export function validateBenchmarkPlan(
           itemId: f.itemId,
           message: f.message,
         })
+      } else if (f.severity === 'error' && f.code !== 'undersized') {
+        findings.push({
+          check: 'duct-sizing',
+          severity: 'error',
+          itemId: f.itemId,
+          message: f.message,
+        })
       }
     }
 
@@ -482,16 +489,19 @@ export function validateBenchmarkPlan(
     }
   }
 
-  // 5. Equal terminal CFM balance in targeted multi-terminal spaces (never filter out null terminals)
+  // 5. Equal terminal CFM balance in targeted multi-terminal spaces (never filter out null or NaN terminals)
   for (const spaceId of options.checkTerminalBalanceSpaceIds ?? []) {
     const terms = supplyTerminals.filter((t) => t.spaceId === spaceId)
     if (terms.length < 2) continue
     const space = spacesById.get(spaceId)
-    const total = space && space.designCfm > 0 ? space.designCfm : terms.reduce((s, t) => s + (t.requiredCfm ?? 0), 0)
+    const total =
+      space && space.designCfm > 0
+        ? space.designCfm
+        : terms.reduce((s, t) => s + (t.requiredCfm != null && Number.isFinite(t.requiredCfm) ? t.requiredCfm : 0), 0)
     const targetEach = total / terms.length
     for (const t of terms) {
-      const actual = t.requiredCfm ?? 0
-      if (Math.abs(actual - targetEach) > balTol) {
+      const actual = t.requiredCfm ?? Number.NaN
+      if (!Number.isFinite(actual) || Math.abs(actual - targetEach) > balTol) {
         findings.push({
           check: 'terminal-cfm-balance',
           severity: 'error',

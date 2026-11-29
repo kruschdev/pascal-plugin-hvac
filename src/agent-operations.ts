@@ -667,9 +667,10 @@ export const hvacAgentOperations = {
         defaultMaterial: input.defaultMaterial ?? 'galvanized-sheet',
         frictionRateInWgPer100Ft: input.frictionRateInWgPer100Ft,
       })
-      const patchBatch = input.includePatches
-        ? buildDuctResizePatches(sceneRecord, sizing, { metadataKey: input.metadataKey ?? 'manualD' })
-        : undefined
+      const patchBatch =
+        input.includePatches && source === 'scene'
+          ? buildDuctResizePatches(sceneRecord, sizing, { metadataKey: input.metadataKey ?? 'manualD' })
+          : undefined
       return { result: { ...sizing, source, ...(patchBatch ? { patchBatch } : {}) } }
     } catch (error) {
       if (error instanceof DuctNetworkSizingError) {

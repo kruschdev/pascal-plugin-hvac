@@ -66,7 +66,7 @@ const ManualDNetworkItemSchema = z.object({
   elementRef: z.string().min(1),
   kind: z.enum(['segment', 'fitting', 'terminal', 'equipment']),
   airflowType: NetworkAirflowType.optional(),
-  connectedItemRefs: z.array(z.string()).optional(),
+  connectedItemRefs: z.array(z.string().min(1)).optional(),
   requiredCfm: z.number().positive().nullable().optional(),
   lengthFt: z.number().nonnegative().optional(),
   equivalentLengthFt: z.number().nonnegative().optional(),

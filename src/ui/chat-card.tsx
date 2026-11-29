@@ -9,6 +9,7 @@ import { HVAC_SCHEDULE_VIEW_ID } from './hvac-panel'
 
 export default function HvacChatCard({ toolName, output, state, actions }: ChatToolCardProps) {
   const data = output?.data as Record<string, unknown> | undefined
+  const isExplicitNetwork = data?.source === 'explicit'
   const rawFindings = Array.isArray(data?.findings) ? (data.findings as Array<Record<string, unknown>>) : []
   const findings = rawFindings.map((f, idx) => {
     if (typeof f.codeRef === 'string') {
@@ -26,7 +27,7 @@ export default function HvacChatCard({ toolName, output, state, actions }: ChatT
       key: `${ref || itemId || 'net'}:${code}:${idx}`,
       badge: code,
       text: typeof f.message === 'string' ? f.message : '',
-      nodeIds: itemId && itemId !== 'fan' ? [itemId] : [],
+      nodeIds: !isExplicitNetwork && itemId && itemId !== 'fan' ? [itemId] : [],
     }
   })
   const scheduleObj = data?.schedule as

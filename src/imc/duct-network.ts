@@ -474,7 +474,7 @@ export function connectCoincidentDuctPorts(
     if (!adj.has(p.itemRef)) adj.set(p.itemRef, new Set())
   }
 
-  const cellSize = toleranceM > 0 ? toleranceM : 1e-6
+  const cellSize = Math.max(toleranceM, 1e-6)
   const cellKey = (cx: number, cy: number, cz: number): string => `${cx},${cy},${cz}`
   const grid = new Map<string, number[]>()
 
@@ -698,20 +698,20 @@ export function sizeManualDDuctNetwork(
     sortedNeighbors.set(ref, [...neighbors].sort())
   }
 
-  // Flag supply terminals with missing requiredCfm (never invent CFM).
+  // Flag terminals with missing requiredCfm (error for supply, info for return/exhaust/outside-air).
   for (const item of items) {
     if (
       item.kind === 'terminal' &&
-      item.airflowType === 'supply' &&
-      (systems as readonly NetworkAirflowType[]).includes('supply') &&
+      item.airflowType !== undefined &&
+      (systems as readonly NetworkAirflowType[]).includes(item.airflowType) &&
       item.requiredCfm == null
     ) {
       findings.push({
         code: 'missing-required-cfm',
-        severity: 'error',
+        severity: item.airflowType === 'supply' ? 'error' : 'info',
         itemId: item.id,
         elementRef: item.elementRef,
-        message: `Supply terminal ${item.elementRef} has no requiredCfm; supply engineer-approved airflow rather than estimating.`,
+        message: `${item.airflowType} terminal ${item.elementRef} has no requiredCfm; supply engineer-approved airflow rather than estimating.`,
       })
     }
   }
@@ -724,7 +724,7 @@ export function sizeManualDDuctNetwork(
   }
 
   const loads = new Map<string, Map<SizedNetworkAirflowType, SegmentLoad>>()
-  const longestPath = new Map<SizedNetworkAirflowType, EffectivePathSummary>()
+  const candidateFanPaths: Array<{ equipmentRef: string; path: EffectivePathSummary }> = []
 
   const terminals = items
     .filter(
@@ -827,18 +827,17 @@ export function sizeManualDDuctNetwork(
         }
       }
       const effectiveLengthFt = round4(measuredLengthFt + equivalentLengthFt)
-      const candidatePath: EffectivePathSummary = {
-        airflowType: system,
-        terminalItemId: terminal.id,
-        itemRefs: refs,
-        measuredLengthFt: round4(measuredLengthFt),
-        equivalentLengthFt: round4(equivalentLengthFt),
-        effectiveLengthFt,
-      }
-      const existingLongest = longestPath.get(system)
-      if (!existingLongest || candidatePath.effectiveLengthFt > existingLongest.effectiveLengthFt) {
-        longestPath.set(system, candidatePath)
-      }
+      candidateFanPaths.push({
+        equipmentRef,
+        path: {
+          airflowType: system,
+          terminalItemId: terminal.id,
+          itemRefs: refs,
+          measuredLengthFt: round4(measuredLengthFt),
+          equivalentLengthFt: round4(equivalentLengthFt),
+          effectiveLengthFt,
+        },
+      })
     }
 
     for (let ref = equipmentRef; ref !== terminal.elementRef; ref = parent.get(ref)!) {
@@ -853,50 +852,80 @@ export function sizeManualDDuctNetwork(
     }
   }
 
+  // Identify mixed-system unclassified segments up front so they are excluded from blower TEL
+  const mixedSegmentRefs = new Set<string>()
+  for (const [elementRef, bySystem] of loads.entries()) {
+    if (bySystem.size > 1) mixedSegmentRefs.add(elementRef)
+  }
+
   let design: ManualDDesignFrictionRate | null = null
   if (fan !== null) {
-    const paths = [...longestPath.values()].sort((a, b) => a.airflowType.localeCompare(b.airflowType))
-    const rawTel = paths.reduce((sum, p) => sum + p.effectiveLengthFt, 0)
-    const totalEffectiveLengthFt = round4(rawTel)
-    if (totalEffectiveLengthFt <= 0) {
-      throw new DuctNetworkSizingError(
-        'missing-length',
-        'fan',
-        'Total effective length is zero: supply lengthFt on traversed supply/return segments (and equivalentLengthFt on fittings).',
-      )
-    }
-    const rawFr = (fan.availableStaticInWg * 100) / rawTel
-    const frictionRateInWgPer100Ft = round4(rawFr)
-    if (frictionRateInWgPer100Ft <= 0) {
-      throw new DuctNetworkSizingError(
-        'non-positive-available-static',
-        'fan',
-        `Derived Manual D friction rate (${rawFr}) rounds to zero; increase blower ESP or shorten runs.`,
-      )
-    }
-    const withinManualDWedge =
-      frictionRateInWgPer100Ft >= MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.min &&
-      frictionRateInWgPer100Ft <= MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.max
-
-    design = {
-      externalStaticInWg: fan.externalStaticInWg,
-      componentLossesInWg: round4(fan.componentLossesInWg),
-      availableStaticInWg: round4(fan.availableStaticInWg),
-      totalEffectiveLengthFt,
-      frictionRateInWgPer100Ft,
-      withinManualDWedge,
-      paths,
+    // Group clean (non-mixed) supply/return effective paths per equipmentRef so multi-AHU scenes
+    // never combine Equipment A's supply path with Equipment B's return path.
+    const longestByEquipment = new Map<string, Map<SizedNetworkAirflowType, EffectivePathSummary>>()
+    for (const { equipmentRef, path } of candidateFanPaths) {
+      if (path.itemRefs.some((ref) => mixedSegmentRefs.has(ref))) continue
+      const bySys = longestByEquipment.get(equipmentRef) ?? new Map<SizedNetworkAirflowType, EffectivePathSummary>()
+      const existing = bySys.get(path.airflowType)
+      if (!existing || path.effectiveLengthFt > existing.effectiveLengthFt) {
+        bySys.set(path.airflowType, path)
+      }
+      longestByEquipment.set(equipmentRef, bySys)
     }
 
-    if (!withinManualDWedge) {
-      const dir = frictionRateInWgPer100Ft < MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.min ? 'below' : 'above'
-      findings.push({
-        code: 'friction-rate-out-of-range',
-        severity: 'warning',
-        itemId: 'fan',
-        elementRef: 'fan',
-        message: `Derived Manual D friction rate ${frictionRateInWgPer100Ft} in. w.g./100 ft is ${dir} the ${MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.min}-${MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.max} wedge.`,
-      })
+    let criticalPaths: EffectivePathSummary[] = []
+    let criticalTel = 0
+    for (const eqRef of [...longestByEquipment.keys()].sort()) {
+      const paths = [...longestByEquipment.get(eqRef)!.values()].sort((a, b) => a.airflowType.localeCompare(b.airflowType))
+      const tel = paths.reduce((sum, p) => sum + p.effectiveLengthFt, 0)
+      if (tel > criticalTel) {
+        criticalTel = tel
+        criticalPaths = paths
+      }
+    }
+
+    if (criticalPaths.length > 0) {
+      const totalEffectiveLengthFt = round4(criticalTel)
+      if (totalEffectiveLengthFt <= 0) {
+        throw new DuctNetworkSizingError(
+          'missing-length',
+          'fan',
+          'Total effective length is zero: supply lengthFt on traversed supply/return segments (and equivalentLengthFt on fittings).',
+        )
+      }
+      const rawFr = (fan.availableStaticInWg * 100) / criticalTel
+      const frictionRateInWgPer100Ft = round4(rawFr)
+      if (frictionRateInWgPer100Ft <= 0) {
+        throw new DuctNetworkSizingError(
+          'non-positive-available-static',
+          'fan',
+          `Derived Manual D friction rate (${rawFr}) rounds to zero; increase blower ESP or shorten runs.`,
+        )
+      }
+      const withinManualDWedge =
+        frictionRateInWgPer100Ft >= MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.min &&
+        frictionRateInWgPer100Ft <= MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.max
+
+      design = {
+        externalStaticInWg: fan.externalStaticInWg,
+        componentLossesInWg: round4(fan.componentLossesInWg),
+        availableStaticInWg: round4(fan.availableStaticInWg),
+        totalEffectiveLengthFt,
+        frictionRateInWgPer100Ft,
+        withinManualDWedge,
+        paths: criticalPaths,
+      }
+
+      if (!withinManualDWedge) {
+        const dir = frictionRateInWgPer100Ft < MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.min ? 'below' : 'above'
+        findings.push({
+          code: 'friction-rate-out-of-range',
+          severity: 'warning',
+          itemId: 'fan',
+          elementRef: 'fan',
+          message: `Derived Manual D friction rate ${frictionRateInWgPer100Ft} in. w.g./100 ft is ${dir} the ${MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.min}-${MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT.max} wedge.`,
+        })
+      }
     }
   }
 
@@ -1082,6 +1111,19 @@ function positiveFiniteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
 }
 
+function isFiniteVec3(value: unknown): value is Vec3 {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    typeof value[0] === 'number' &&
+    typeof value[1] === 'number' &&
+    typeof value[2] === 'number' &&
+    Number.isFinite(value[0]) &&
+    Number.isFinite(value[1]) &&
+    Number.isFinite(value[2])
+  )
+}
+
 function readTerminalCfmFromNode(node: LooseSceneNode): number | null {
   const fromDesign = positiveFiniteNumber(node.designCfm)
   if (fromDesign !== null) return fromDesign
@@ -1132,13 +1174,10 @@ function mapTerminalKindToAirflow(kind: string | undefined): NetworkAirflowType 
 }
 
 function nativeFittingPortPositions(node: LooseSceneNode): Vec3[] {
-  if (!node.position) return []
-  const rot: Vec3 =
-    Array.isArray(node.rotation) && node.rotation.length === 3
-      ? (node.rotation as Vec3)
-      : [0, extractYawRad(node.rotation), 0]
-  const d1 = typeof node.diameter === 'number' && node.diameter > 0 ? node.diameter : 8
-  const d2 = typeof node.diameter2 === 'number' && node.diameter2 > 0 ? node.diameter2 : d1
+  if (!isFiniteVec3(node.position)) return []
+  const rot: Vec3 = isFiniteVec3(node.rotation) ? node.rotation : [0, extractYawRad(node.rotation), 0]
+  const d1 = positiveFiniteNumber(node.diameter) ?? 8
+  const d2 = positiveFiniteNumber(node.diameter2) ?? d1
   const main = nativeFittingLegLengthM(d1)
   const branch = nativeFittingLegLengthM(d2)
   const ft = node.fittingType ?? 'coupling'
@@ -1156,10 +1195,12 @@ function nativeFittingPortPositions(node: LooseSceneNode): Vec3[] {
       [0.1, 0, 0],
     ]
   } else if (ft === 'elbow') {
-    const theta = ((typeof node.angle === 'number' ? node.angle : 90) * Math.PI) / 180
+    const deg = typeof node.angle === 'number' && Number.isFinite(node.angle) ? node.angle : 90
+    const theta = (deg * Math.PI) / 180
     locals = [[-main, 0, 0], scale3([Math.cos(theta), 0, Math.sin(theta)], main)]
   } else if (ft === 'tee') {
-    const phi = ((typeof node.branchAngle === 'number' ? node.branchAngle : 90) * Math.PI) / 180
+    const deg = typeof node.branchAngle === 'number' && Number.isFinite(node.branchAngle) ? node.branchAngle : 90
+    const phi = (deg * Math.PI) / 180
     locals = [[-main, 0, 0], [main, 0, 0], scale3([Math.cos(phi), 0, Math.sin(phi)], branch)]
   } else if (ft === 'cross') {
     locals = [
@@ -1226,7 +1267,7 @@ export function extractSceneDuctNetwork(
   const sortedNodes = Object.values(nodes).sort((a, b) => a.id.localeCompare(b.id))
 
   for (const node of sortedNodes) {
-    if (node.type === 'hvac:equipment' && node.position) {
+    if (node.type === 'hvac:equipment' && isFiniteVec3(node.position)) {
       const kind = node.equipmentKind ?? ''
       if (
         kind === 'air-handler' ||
@@ -1249,15 +1290,15 @@ export function extractSceneDuctNetwork(
           airflowType,
         })
       }
-    } else if (node.type === 'hvac-equipment' && node.position) {
+    } else if (node.type === 'hvac-equipment' && isFiniteVec3(node.position)) {
       if (node.equipmentType === 'condenser') continue
       const rotYRad = extractYawRad(node.rotation)
-      const w = typeof node.width === 'number' && node.width > 0 ? node.width : 0.6
-      const h = typeof node.height === 'number' && node.height > 0 ? node.height : 1.4
+      const w = positiveFiniteNumber(node.width) ?? 0.6
+      const h = positiveFiniteNumber(node.height) ?? 1.4
       rawItems.push({ id: node.id, elementRef: node.id, kind: 'equipment', airflowType: 'unknown', connectedItemRefs: [] })
       ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, h, 0], rotYRad)), airflowType: 'supply' })
       ports.push({ itemRef: node.id, position: add3(node.position, rotY([-w / 2, h * 0.35, 0], rotYRad)), airflowType: 'return' })
-    } else if (node.type === 'hvac:plenum' && node.position) {
+    } else if (node.type === 'hvac:plenum' && isFiniteVec3(node.position)) {
       const airflowType: NetworkAirflowType =
         node.plenumKind === 'supply-plenum' || node.plenumKind === 'zone-damper-manifold'
           ? 'supply'
@@ -1273,7 +1314,7 @@ export function extractSceneDuctNetwork(
         connectedItemRefs: [],
       })
       ports.push({ itemRef: node.id, position: node.position, airflowType })
-    } else if (node.type === 'duct-fitting' && node.position) {
+    } else if (node.type === 'duct-fitting' && isFiniteVec3(node.position)) {
       const airflowType = mapDuctSystemToAirflow(node.system)
       if (airflowType === null) continue
       const eqLen =
@@ -1293,7 +1334,7 @@ export function extractSceneDuctNetwork(
       for (const pt of nativeFittingPortPositions(node)) {
         ports.push({ itemRef: node.id, position: pt, airflowType })
       }
-    } else if ((node.type === 'hvac:terminal' || node.type === 'duct-terminal') && node.position) {
+    } else if ((node.type === 'hvac:terminal' || node.type === 'duct-terminal') && isFiniteVec3(node.position)) {
       const airflowType = mapTerminalKindToAirflow(node.terminalKind ?? node.terminalType)
       if (!airflowType) continue
       const eqLen =
@@ -1323,7 +1364,12 @@ export function extractSceneDuctNetwork(
       } else {
         ports.push({ itemRef: node.id, position: node.position, airflowType })
       }
-    } else if ((node.type === 'hvac:duct-run' || node.type === 'duct-segment') && Array.isArray(node.path) && node.path.length >= 2) {
+    } else if (
+      (node.type === 'hvac:duct-run' || node.type === 'duct-segment') &&
+      Array.isArray(node.path) &&
+      node.path.length >= 2 &&
+      node.path.every(isFiniteVec3)
+    ) {
       const airflowType = mapDuctSystemToAirflow(node.system)
       if (!airflowType) continue
       const airMaterial: DuctAirMaterial =
@@ -1331,15 +1377,14 @@ export function extractSceneDuctNetwork(
           ? node.material
           : 'galvanized-sheet'
       const shape = node.shape === 'rect' ? 'rectangular' : node.shape
+      const diam = positiveFiniteNumber(node.diameter)
+      const widthIn = positiveFiniteNumber(node.width)
+      const heightIn = positiveFiniteNumber(node.height)
       const existing: ExistingDuctSection | undefined =
-        shape === 'round' && typeof node.diameter === 'number' && node.diameter > 0
-          ? { shape: 'round', diameterIn: node.diameter }
-          : (shape === 'rectangular' || shape === 'oval') &&
-              typeof node.width === 'number' &&
-              node.width > 0 &&
-              typeof node.height === 'number' &&
-              node.height > 0
-            ? { shape, widthIn: node.width, heightIn: node.height }
+        shape === 'round' && diam !== null
+          ? { shape: 'round', diameterIn: diam }
+          : (shape === 'rectangular' || shape === 'oval') && widthIn !== null && heightIn !== null
+            ? { shape, widthIn, heightIn }
             : undefined
 
       rawItems.push({
@@ -1403,7 +1448,7 @@ export type DuctResizePatchBatch = {
 }
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true
+  if (Object.is(a, b)) return true
   if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false
   if (Array.isArray(a) !== Array.isArray(b)) return false
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -1467,8 +1512,9 @@ export function buildDuctResizePatches(
 
     if (patchedDiameter !== null) {
       actualDiameterIn = patchedDiameter
-      velocityFpm = round3(roundDuctVelocityFpmExact(seg.cfm, patchedDiameter))
-      frictionRateInWgPer100Ft = round4(roundDuctFrictionRateExact(seg.cfm, patchedDiameter, seg.recommended.material))
+      // Reuse exact recommended velocity/frictionRate computed from unrounded CFM so Pass 2 is 100% idempotent
+      velocityFpm = seg.recommended.velocityFpm
+      frictionRateInWgPer100Ft = seg.recommended.frictionRateInWgPer100Ft
       status = 'ok'
     } else if (seg.grade !== null) {
       actualDiameterIn = seg.grade.actualDiameterIn
