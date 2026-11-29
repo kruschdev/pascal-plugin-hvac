@@ -5,7 +5,7 @@
  */
 
 import type { ChatToolCardProps } from '@pascal-app/editor'
-import { HVAC_SCHEDULE_VIEW_ID } from './hvac-panel'
+import { HVAC_SCHEDULE_VIEW_ID } from '../render'
 
 export default function HvacChatCard({ toolName, output, state, actions }: ChatToolCardProps) {
   const data = output?.data as Record<string, unknown> | undefined

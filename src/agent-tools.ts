@@ -5,6 +5,7 @@
 
 import type { PluginAgentTools } from '@pascal-app/core/agent-tools'
 import { z } from 'zod'
+import { HVAC_PLUGIN_ID, HVAC_PLUGIN_VERSION } from './imc/constants'
 
 const Vec3 = z.tuple([z.number(), z.number(), z.number()])
 
@@ -79,9 +80,9 @@ const ManualDFanStaticSchema = z.object({
 })
 
 export const hvacAgentTools: PluginAgentTools = {
-  pluginId: 'krusch:hvac',
+  pluginId: HVAC_PLUGIN_ID,
   apiVersion: 1,
-  version: '0.2.0',
+  version: HVAC_PLUGIN_VERSION,
   instructions:
     'HVAC holds Priority #3 MEP right-of-way (1. Structural -> 2. Plumbing -> 3. HVAC -> 4. Electrical). HVAC ductwork yields around Structural beams/columns, Plumbing DWV gravity pipes/stacks, and NEC 110.26(E) Dedicated Electrical Space above panels. Every powered HVAC unit automatically publishes an `electricalDemand` payload so Electrical adds its breakers and 3D power runs, and gas furnaces publish `gasBtuh` for Plumbing IFGC gas sizing.',
   skills: [
@@ -114,6 +115,8 @@ export const hvacAgentTools: PluginAgentTools = {
         heatStripKw: z.number().min(0).max(30).optional(),
         refrigerant: z.enum(['R-454B', 'R-32', 'R-410A']).optional(),
         occupancy: z.enum(['residential', 'commercial']).default('residential'),
+        useDefaultMountHeight: z.boolean().default(false),
+        autoConnect: z.boolean().default(false),
       },
       annotations: { destructiveHint: false, idempotentHint: false },
     },
@@ -149,6 +152,10 @@ export const hvacAgentTools: PluginAgentTools = {
         roomName: z.string().default('Living Room'),
         designCfm: z.number().min(0).max(5000).optional(),
         neckSizeIn: z.number().min(0).max(24).optional(),
+        useDefaultMountHeight: z.boolean().default(false),
+        autoConnect: z.boolean().default(false),
+        occupancy: z.enum(['residential', 'commercial']).default('residential'),
+        plenumLocation: z.enum(['attic', 'crawlspace', 'basement', 'conditioned-soffit']).default('attic'),
       },
       annotations: { destructiveHint: false, idempotentHint: false },
     },
@@ -171,6 +178,7 @@ export const hvacAgentTools: PluginAgentTools = {
         diameter: z.number().min(0.5).max(36).optional(),
         airflowCfm: z.number().min(0).max(15000).optional(),
         insulationR: z.number().min(0).max(16).optional(),
+        occupancy: z.enum(['residential', 'commercial']).default('residential'),
         plenumLocation: z.enum(['attic', 'crawlspace', 'basement', 'conditioned-soffit']).default('attic'),
       },
       annotations: { destructiveHint: false, idempotentHint: false },
@@ -179,7 +187,7 @@ export const hvacAgentTools: PluginAgentTools = {
       name: 'hvac_autopopulate',
       title: 'One-click Manual J / D / IMC auto-populate HVAC',
       description:
-        'Scan rooms, walls, and Priority #1/#2 obstacles to size Manual J heating/cooling loads, place indoor & outdoor HVAC equipment, route Manual D trunks & branches, linesets, condensate drains, ERV, and bath exhaust.',
+        'Scan rooms, walls, placed furnishing grates / catalog SKUs, and Priority #1/#2 obstacles to size Manual J heating/cooling loads, place indoor & outdoor HVAC equipment, route Manual D trunks & branches, linesets, condensate drains, ERV, and bath exhaust. Pass syncOnly: true to adopt only newly placed unlinked grates/SKUs without clearing existing HVAC nodes.',
       runsIn: 'operation',
       input: {
         levelId: z.string().optional(),
@@ -194,6 +202,7 @@ export const hvacAgentTools: PluginAgentTools = {
         includeErv: z.boolean().default(true),
         includeExhaustFans: z.boolean().default(true),
         clearExisting: z.boolean().default(true),
+        syncOnly: z.boolean().default(false),
       },
       annotations: { destructiveHint: true, idempotentHint: false },
     },
@@ -226,7 +235,7 @@ export const hvacAgentTools: PluginAgentTools = {
         laborRateUsd: z.number().min(20).max(400).default(120),
         materialMarkupPct: z.number().min(0).max(100).default(0),
         salesTaxPct: z.number().min(0).max(25).default(0),
-        includeInsulation: z.boolean().default(false),
+        includeInsulation: z.boolean().default(true),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },

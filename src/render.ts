@@ -4,13 +4,13 @@
  */
 
 import type { AnyNodeDefinition, Plugin } from '@pascal-app/core'
+import { HVAC_PLUGIN_ID, HVAC_PLUGIN_VERSION, HVAC_SCHEDULE_VIEW_ID } from './imc/constants'
 import { hvacDuctRunRenderDefinition } from './nodes/duct-run'
 import { hvacEquipmentRenderDefinition } from './nodes/equipment'
 import { hvacPlenumRenderDefinition } from './nodes/plenum'
 import { hvacTerminalRenderDefinition } from './nodes/terminal'
 
-export const HVAC_PLUGIN_ID = 'krusch:hvac' as const
-export const HVAC_SCHEDULE_VIEW_ID = 'krusch:hvac:schedule' as const
+export { HVAC_PLUGIN_ID, HVAC_PLUGIN_VERSION, HVAC_SCHEDULE_VIEW_ID }
 
 export const hvacRenderPlugin: Plugin = {
   id: HVAC_PLUGIN_ID,

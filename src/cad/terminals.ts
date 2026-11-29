@@ -11,11 +11,50 @@ import { createHvacMaterialPool } from './materials'
 export function buildHvacTerminalCad(params: {
   terminalKind: HvacTerminalKind
   neckSizeIn?: number
+  roughInOnly?: boolean
 }): Group {
-  const { terminalKind, neckSizeIn = 6 } = params
+  const { terminalKind, neckSizeIn = 6, roughInOnly = false } = params
   const pool = createHvacMaterialPool()
   const g = new Group()
   g.name = `hvac-terminal-${terminalKind}`
+
+  const safeNeckIn = Number.isFinite(neckSizeIn) ? neckSizeIn : 6
+  const neckRadius = Math.max(0.05, (Math.max(4, safeNeckIn) * 0.0254) / 2)
+
+  if (roughInOnly) {
+    if (terminalKind === 'smart-thermostat' || terminalKind === 'zone-sensor') {
+      const ring = new Mesh(new BoxGeometry(0.055, 0.055, 0.014), pool.galvanizedSheet)
+      ring.position.z = -0.012
+      g.add(ring)
+      return g
+    }
+    if (terminalKind === 'mini-split-wall-head') {
+      const stub = new Mesh(new CylinderGeometry(0.016, 0.016, 0.08, 10), pool.copperInsulated)
+      stub.rotation.x = Math.PI / 2
+      stub.position.set(0, -0.02, -0.06)
+      g.add(stub)
+      return g
+    }
+    if (terminalKind === 'supply-floor-register') {
+      // Concealed galvanized floor boot strictly below finished floor (max Y = -0.005)
+      const boot = new Mesh(new BoxGeometry(0.24, 0.14, 0.1), pool.galvanizedSheet)
+      boot.position.y = -0.075
+      g.add(boot)
+      return g
+    }
+    if (terminalKind === 'supply-ceiling-diffuser' || terminalKind === 'exhaust-grille' || terminalKind === 'return-grille') {
+      // Concealed galvanized ceiling register box / neck collar above ceiling plane
+      const collar = new Mesh(new CylinderGeometry(neckRadius, neckRadius, 0.08, 14), pool.galvanizedSheet)
+      collar.position.y = 0.045
+      g.add(collar)
+      return g
+    }
+    // Wall register / transfer grille / intake rough-in stack boot recessed behind wall face
+    const stackBoot = new Mesh(new BoxGeometry(0.24, 0.11, 0.07), pool.galvanizedSheet)
+    stackBoot.position.z = -0.045
+    g.add(stackBoot)
+    return g
+  }
 
   if (terminalKind === 'smart-thermostat' || terminalKind === 'zone-sensor') {
     const isStat = terminalKind === 'smart-thermostat'

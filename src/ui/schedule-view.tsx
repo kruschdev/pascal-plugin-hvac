@@ -9,7 +9,12 @@ import { useScene, useViewer } from '@pascal-app/editor'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { DuctBranchAssignment } from '../cad/plenum-cutaway'
 import { auditSceneHvac } from '../imc/audit'
-import type { DuctFramingClearance, SceneNodeLike } from '../imc/framing-interop'
+import {
+  type DuctFramingClearance,
+  type SceneNodeLike,
+  belongsToLevel,
+  resolveNodeLevelId,
+} from '../imc/framing-interop'
 import { buildHvacBom, formatHvacBomCsv } from '../imc/pricing'
 import { collectSceneFramingClearances } from '../imc/routing'
 import { buildHvacSchedule, formatHvacScheduleCsv } from '../imc/schedule'
@@ -49,17 +54,30 @@ export default function HvacScheduleView() {
   )
   const bom = useMemo(
     () =>
-      buildHvacBom(record, {
-        codeEdition,
-        climateZone,
-        occupancy,
-        laborRateUsd,
-        materialMarkupPct,
-        salesTaxPct,
-        includeInsulation,
-        schedule,
-      }),
-    [record, codeEdition, climateZone, occupancy, laborRateUsd, materialMarkupPct, salesTaxPct, includeInsulation, schedule],
+      activeTab === 'bom'
+        ? buildHvacBom(record, {
+            codeEdition,
+            climateZone,
+            occupancy,
+            laborRateUsd,
+            materialMarkupPct,
+            salesTaxPct,
+            includeInsulation,
+            schedule,
+          })
+        : null,
+    [
+      activeTab,
+      record,
+      codeEdition,
+      climateZone,
+      occupancy,
+      laborRateUsd,
+      materialMarkupPct,
+      salesTaxPct,
+      includeInsulation,
+      schedule,
+    ],
   )
 
   const clearances = useMemo<DuctFramingClearance[]>(() => {
@@ -85,10 +103,12 @@ export default function HvacScheduleView() {
   )
   const cutawayBranches = useMemo<DuctBranchAssignment[]>(() => {
     if (activeTab !== 'cutaway') return []
+    const activeUnitLevelId = activeUnit ? resolveNodeLevelId(record, activeUnit) : null
     const out: DuctBranchAssignment[] = []
     let idx = 0
     for (const n of Object.values(record)) {
       if (n.type !== 'hvac:duct-run') continue
+      if (activeUnitLevelId && !belongsToLevel(record, n, activeUnitLevelId)) continue
       const sys = String(n.system ?? '')
       if (sys !== 'supply-branch' && sys !== 'return-branch') continue
       out.push({
@@ -100,7 +120,7 @@ export default function HvacScheduleView() {
       })
     }
     return out
-  }, [record, activeTab])
+  }, [record, activeTab, activeUnit])
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
@@ -109,14 +129,25 @@ export default function HvacScheduleView() {
     }
   }, [])
 
-  const copyCsv = (label: string, csv: string) => {
-    navigator.clipboard?.writeText(csv).catch(() => {})
-    setCopiedMsg(`Copied ${label} CSV`)
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
-    copyTimerRef.current = setTimeout(() => {
-      setCopiedMsg(null)
-      copyTimerRef.current = null
-    }, 2000)
+  const copyCsv = async (label: string, csv: string) => {
+    const showToast = (msg: string) => {
+      setCopiedMsg(msg)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedMsg(null)
+        copyTimerRef.current = null
+      }, 2000)
+    }
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      showToast(`Clipboard unavailable for ${label} CSV`)
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(csv)
+      showToast(`Copied ${label} CSV`)
+    } catch {
+      showToast(`Failed to copy ${label} CSV`)
+    }
   }
 
   const tabs: ReadonlyArray<[HvacScheduleTab, string]> = [
@@ -124,7 +155,7 @@ export default function HvacScheduleView() {
     ['loads', 'Loads & Power/Gas'],
     ['audit', `IMC Audit (${audit.errorCount}/${audit.warningCount})`],
     ['framing', activeTab === 'framing' ? `Framing & Soffits (${clearances.length})` : 'Framing & Soffits'],
-    ['bom', `BOM ($${Math.round(bom.grandTotalUsd).toLocaleString()})`],
+    ['bom', bom ? `BOM ($${Math.round(bom.grandTotalUsd).toLocaleString()})` : 'BOM'],
     ['cutaway', '3D Air Handler Cutaway'],
   ]
 
@@ -367,7 +398,7 @@ export default function HvacScheduleView() {
       )}
 
       {/* Tab 5: Priced BOM & IECC Envelope Insulation Takeoff */}
-      {activeTab === 'bom' && (
+      {activeTab === 'bom' && bom && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
             <label>

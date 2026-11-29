@@ -14,6 +14,7 @@ import {
   belongsToLevel,
   resolveNodeLevelId,
 } from './framing-interop'
+import { detectFurnishingHvacItems } from './furnishings-interop'
 import {
   type HvacObstacle,
   type RoomPolygon2D,
@@ -21,7 +22,9 @@ import {
   detectHvacClashes,
   extractHvacObstacles,
   extractRoomPolygons,
+  isOpenConceptLivingKitchenRoom,
   measureCondensateSlope,
+  pathCrossesAnyPolygon2D,
   pointInPolygon2D,
   polylineLengthM,
   resolveLevelHeightM,
@@ -635,6 +638,32 @@ export function auditSceneHvac(
       }
     }
 
+    // IRC R302.5.2: Air ducts in or penetrating an attached garage must be minimum 26-gauge sheet steel (never flex/ductboard)
+    const isAirDuctSystem =
+      system === 'supply-trunk' ||
+      system === 'supply-branch' ||
+      system === 'return-trunk' ||
+      system === 'return-branch' ||
+      system === 'fresh-air-erv'
+    if (isAirDuctSystem && material !== 'galvanized-sheet' && path.length >= 2) {
+      const runGarageRooms = getRoomsForLevel(runLevelId).filter((r) => r.category === 'garage')
+      if (runGarageRooms.length > 0) {
+        const crossedGarage = runGarageRooms.find((g) =>
+          pathCrossesAnyPolygon2D(path, [g.polygon], 0.25, levelH + 0.05, -0.05),
+        )
+        if (crossedGarage) {
+          push({
+            severity: 'error',
+            codeRef: 'IRC R302.5.2 / IMC 601.5',
+            title: `Non-metallic air duct penetrates attached garage (${crossedGarage.name})`,
+            detail: `${run.name ?? run.id} (${material}) passes through "${crossedGarage.name}". IRC R302.5.2 requires ducts in or penetrating a garage to be minimum 26-gauge galvanized sheet steel with zero openings into the garage.`,
+            suggestedFix: 'Upgrade the duct run to galvanized-sheet (26-gauge steel) or re-route outside the garage.',
+            nodeIds: [run.id],
+          })
+        }
+      }
+    }
+
     // Refrigerant Lineset length check (> 50 ft requires additional refrigerant charge / oil trap)
     if (system === 'refrigerant-lineset' && lengthFt > 50) {
       push({
@@ -680,11 +709,17 @@ export function auditSceneHvac(
     }
   }
 
-  // Prohibited return-air intake zones (IMC 601.5 / IRC M1602.2 — single-source declarative rule)
+  // Prohibited return-air intake zones (IMC 601.5 / IRC M1602.2) & Garage air-separation (IRC R302.5)
   const requireBelowCeilingForAttic =
     IMC_PROHIBITED_RETURN_ZONES_RULE.params.requireBelowCeilingForAttic === true
   for (const t of terminals) {
-    if (t.terminalKind !== 'return-grille') continue
+    const isReturnGrille = t.terminalKind === 'return-grille'
+    const isSupplyOrTransfer =
+      t.terminalKind === 'supply-floor-register' ||
+      t.terminalKind === 'supply-ceiling-diffuser' ||
+      t.terminalKind === 'supply-wall-register' ||
+      t.terminalKind === 'transfer-grille'
+    if (!isReturnGrille && !isSupplyOrTransfer) continue
     const tLvlId = resolveNodeLevelId(nodes, t)
     const lvlRooms = getRoomsForLevel(tLvlId)
     const lvlH = getLevelH(tLvlId)
@@ -706,6 +741,49 @@ export function auditSceneHvac(
     const containingRoom = matchingRooms[0]
     const roomLabel = containingRoom?.name ?? (typeof t.roomName === 'string' ? t.roomName : '')
     const roomCat = containingRoom?.category ?? (roomLabel ? classifyHvacRoomName(roomLabel) : 'other')
+
+    // Garage air separation: never allow conditioned supply or transfer grates inside an attached garage
+    if (isSupplyOrTransfer) {
+      if (roomCat === 'garage') {
+        push({
+          severity: 'error',
+          codeRef: 'IMC 601.5 / IRC R302.5',
+          title: 'HVAC supply or transfer grate placed inside attached garage',
+          detail: `${t.name ?? t.id} is located inside ${roomLabel || 'garage'}; IMC 601.5 and IRC R302.5 prohibit air openings connecting a conditioned HVAC system to an attached garage.`,
+          suggestedFix: 'Relocate or remove supply and transfer grates from the garage to preserve garage-to-living air separation.',
+          nodeIds: [t.id],
+        })
+      }
+      continue
+    }
+
+    // IMC 601.5 Exception 5: open-concept living/dining/kitchen zones permit return air below ceiling
+    // provided the return intake maintains >= 10 ft (3.05 m) clearance from kitchen range hoods/cooking appliances.
+    if (isOpenConceptLivingKitchenRoom(roomLabel, roomCat) && termY <= lvlH) {
+      const tx = pos ? Number(pos[0]) : NaN
+      const tz = pos ? Number(pos[2]) : NaN
+      const placedCookingItems = detectFurnishingHvacItems(nodes, tLvlId).filter(
+        (item) =>
+          item.role.role === 'kitchen-range' ||
+          (item.role.role === 'equipment' && item.role.equipmentKind === 'range-hood'),
+      )
+      const nearCookingAppliance =
+        Number.isFinite(tx) &&
+        Number.isFinite(tz) &&
+        (equipment.some(
+          (eq) =>
+            eq.equipmentKind === 'range-hood' &&
+            belongsToLevel(nodes, eq, tLvlId) &&
+            Array.isArray(eq.position) &&
+            eq.position.length >= 3 &&
+            Math.hypot(tx - Number(eq.position[0]), tz - Number(eq.position[2])) < 3.05,
+        ) ||
+          placedCookingItems.some(
+            (item) => Math.hypot(tx - item.position[0], tz - item.position[2]) < 3.05,
+          ))
+      if (!nearCookingAppliance) continue
+    }
+
     const returnEval = evaluatePlacementCandidate(
       [IMC_PROHIBITED_RETURN_ZONES_RULE],
       {

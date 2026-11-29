@@ -216,20 +216,21 @@ const html = `<!doctype html>
     <div class="stats">
       <div class="stat"><div class="num sky">42</div><div class="lbl">MIT 3D CAD .glb Models</div></div>
       <div class="stat"><div class="num violet">26</div><div class="lbl">Live Equipment &amp; Terminals</div></div>
-      <div class="stat"><div class="num emerald">46/46</div><div class="lbl">IMC &amp; CAD Tests</div></div>
+      <div class="stat"><div class="num emerald">139/139</div><div class="lbl">IMC &amp; CAD Tests</div></div>
     </div>
     <div class="tags">
       <span class="tag">ACCA Manual J / D / S</span>
-      <span class="tag">4-Trade Priority #3</span>
-      <span class="tag">ASHRAE 62.2 &amp; IECC</span>
-      <span class="tag">8 Pure Zod Agent Tools</span>
+      <span class="tag">4-Trade MEPS Coordination</span>
+      <span class="tag">X-Ray HVAC &amp; Priority #3</span>
+      <span class="tag">ASHRAE 62.1 / 62.2 / 90.1</span>
+      <span class="tag">9 Pure Zod Agent Tools</span>
     </div>
     <div class="footer"><strong>github.com/kruschdev/pascal-plugin-hvac</strong> · @kruschdev</div>
   </div>
   <div class="right">
     <div class="hero-frame">
       <img src="${houseImg}" />
-      <div class="badge-cap">Live Pascal Editor · Priority #3 3D Duct Routing &amp; IMC Auto-Populate</div>
+      <div class="badge-cap">Live Pascal Editor · Full 4-Trade MEP (Structural, Plumbing, HVAC &amp; Electrical)</div>
     </div>
     <div class="sub-row">
       <div class="sub-frame cutaway-crop">

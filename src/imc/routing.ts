@@ -195,12 +195,69 @@ export function classifyHvacRoomName(name: string): RoomPolygon2D['category'] {
   return 'other'
 }
 
+/**
+ * Shared kitchen zone detector matching both `category === 'kitchen'` and open-plan room names
+ * (e.g. a zone with `rawCategory: 'living'` named `"Open Living & Kitchen"`).
+ */
+export function roomHasKitchenZone(room: { readonly name: string; readonly category: string }): boolean {
+  return room.category === 'kitchen' || /kitchen|kicthen|cuisine|cocina|k[uü]che/i.test(room.name)
+}
+
+/**
+ * IMC 601.5 Exception 5 / IRC M1602.2: An open-concept combined living/dining/great-room and
+ * kitchen zone (e.g. "Open Living, Dining & Kitchen") is eligible to host a return air grille
+ * in the habitable living portion rather than being blocked as a closed kitchen.
+ */
+export function isOpenConceptLivingKitchenRoom(roomName: string, category: string): boolean {
+  if (!roomHasKitchenZone({ name: roomName, category })) return false
+  return /living|great|family|studio|lounge|s[eé]jour|salon|wohnzimmer/i.test(roomName)
+}
+
 export function pointInPolygon2D(
   px: number,
   pz: number,
   polygon: ReadonlyArray<readonly [number, number]>,
 ): boolean {
   return kernelPointInPolygon2D(px, pz, polygon)
+}
+
+/**
+ * Sample every segment of a 3D polyline in XZ at <= `stepM` intervals and return true if any
+ * point (optionally filtered by `maxY`) falls inside any of the given 2D polygons.
+ * Prevents segment-crossing blind spots where start/end vertices sit outside a forbidden zone (e.g. a garage).
+ */
+export function pathCrossesAnyPolygon2D(
+  path: ReadonlyArray<Vec3>,
+  polygons: ReadonlyArray<ReadonlyArray<readonly [number, number]>>,
+  stepM = 0.25,
+  maxY?: number,
+  minY?: number,
+): boolean {
+  if (polygons.length === 0 || path.length === 0) return false
+  const hitAt = (x: number, y: number, z: number): boolean => {
+    if (maxY !== undefined && y > maxY) return false
+    if (minY !== undefined && y < minY) return false
+    return polygons.some((poly) => poly.length >= 3 && pointInPolygon2D(x, z, poly))
+  }
+  if (path.length === 1) {
+    const p = path[0]!
+    return hitAt(p[0], p[1], p[2])
+  }
+  const safeStep = Math.max(0.05, stepM)
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1]!
+    const b = path[i]!
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    const steps = Math.max(1, Math.ceil(len / safeStep))
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps
+      const x = a[0] + (b[0] - a[0]) * t
+      const y = a[1] + (b[1] - a[1]) * t
+      const z = a[2] + (b[2] - a[2]) * t
+      if (hitAt(x, y, z)) return true
+    }
+  }
+  return false
 }
 
 export function polygonAreaAndCentroid(
@@ -1361,12 +1418,30 @@ export function routeHvacDuctRun(params: {
     const fromSafeY = safeEndY(from)
     const toSafeY = safeEndY(to)
 
-    const dropToSoffit = (rawPts: Vec3[], targetY: number): Vec3[] =>
-      cleanPath(
-        rawPts.map((p, idx) =>
-          idx === 0 || idx === rawPts.length - 1 ? p : ([p[0], Math.min(p[1], targetY), p[2]] as Vec3),
-        ),
-      )
+    const dropToSoffit = (rawPts: Vec3[], targetY: number): Vec3[] => {
+      if (rawPts.length < 2) return cleanPath(rawPts)
+      const outPts: Vec3[] = []
+      const first = rawPts[0]!
+      outPts.push(first)
+      const hasHoriz = rawPts.some((p) => Math.hypot(p[0] - first[0], p[2] - first[2]) > 0.02)
+      const startDropY = Math.min(first[1], targetY)
+      if (hasHoriz && Math.abs(first[1] - startDropY) > 0.02) {
+        outPts.push([first[0], startDropY, first[2]])
+      }
+      for (let idx = 1; idx < rawPts.length - 1; idx++) {
+        const p = rawPts[idx]!
+        outPts.push([p[0], Math.min(p[1], targetY), p[2]])
+      }
+      const last = rawPts[rawPts.length - 1]!
+      const prev = outPts[outPts.length - 1]!
+      if (Math.hypot(last[0] - prev[0], last[2] - prev[2]) > 0.02) {
+        const travelY = Math.min(prev[1], targetY)
+        if (Math.abs(prev[1] - travelY) > 0.02) outPts.push([prev[0], travelY, prev[2]])
+        if (Math.abs(last[1] - travelY) > 0.02) outPts.push([last[0], travelY, last[2]])
+      }
+      outPts.push(last)
+      return cleanPath(outPts)
+    }
 
     // If corridor has no width at y, or both ends sit outside the same eave side, route cleanly at soffit/safe height
     if (safeHalf < 0.15 || (fromPerp < lo && toPerp < lo) || (fromPerp > hi && toPerp > hi)) {

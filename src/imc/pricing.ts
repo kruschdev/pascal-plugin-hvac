@@ -153,16 +153,31 @@ export function buildHvacBom(
     })
   }
 
-  // 1. Equipment
+  // 1. Equipment (price roughInOnly catalog/furnishing-linked equipment as mechanical rough-in & trim-out only)
   const eqCounts = new Map<HvacEquipmentKind, number>()
+  const eqRoughInCounts = new Map<HvacEquipmentKind, number>()
+  let condensateUnitCount = 0
   for (const n of all) {
     if (n.type !== 'hvac:equipment') continue
     const k = (n.equipmentKind as HvacEquipmentKind) || 'air-handler'
-    eqCounts.set(k, (eqCounts.get(k) ?? 0) + 1)
+    if (n.roughInOnly === true) {
+      eqRoughInCounts.set(k, (eqRoughInCounts.get(k) ?? 0) + 1)
+    } else {
+      eqCounts.set(k, (eqCounts.get(k) ?? 0) + 1)
+    }
+    const needsPan =
+      typeof n.hasSecondaryDrainPan === 'boolean'
+        ? n.hasSecondaryDrainPan
+        : Boolean(HVAC_EQUIPMENT_SPECS[k]?.needsCondensate)
+    if (needsPan) condensateUnitCount += 1
   }
   for (const [k, qty] of eqCounts) {
     const p = EQUIPMENT_PRICES[k] ?? { mat: 1200, hrs: 5.0, label: k }
     addLine('Equipment', p.label, 'ea', qty, p.mat, qty * p.hrs)
+  }
+  for (const [k, qty] of eqRoughInCounts) {
+    const p = EQUIPMENT_PRICES[k] ?? { mat: 1200, hrs: 5.0, label: k }
+    addLine('Equipment', `${p.label} (Owner-Supplied Mechanical Rough-In)`, 'ea', qty, round2(Math.min(185, p.mat * 0.12)), qty * round2(p.hrs * 0.65))
   }
 
   // 2. Plenums
@@ -196,31 +211,40 @@ export function buildHvacBom(
     )
   }
 
-  // 4. Terminals & Controls
+  // 4. Terminals & Controls (roughInOnly linked grates/registers bill galvanized boot & collar only, avoiding double-counting with Furnishings/Catalog)
   const termCounts = new Map<HvacTerminalKind, number>()
+  const termRoughInCounts = new Map<HvacTerminalKind, number>()
   for (const n of all) {
     if (n.type !== 'hvac:terminal') continue
     const k = (n.terminalKind as HvacTerminalKind) || 'supply-ceiling-diffuser'
-    termCounts.set(k, (termCounts.get(k) ?? 0) + 1)
+    if (n.roughInOnly === true) {
+      termRoughInCounts.set(k, (termRoughInCounts.get(k) ?? 0) + 1)
+    } else {
+      termCounts.set(k, (termCounts.get(k) ?? 0) + 1)
+    }
   }
   for (const [k, qty] of termCounts) {
     const p = TERMINAL_PRICES[k] ?? { mat: 35, hrs: 0.5, label: k }
     addLine('Terminals & Controls', p.label, 'ea', qty, p.mat, qty * p.hrs)
   }
+  for (const [k, qty] of termRoughInCounts) {
+    const p = TERMINAL_PRICES[k] ?? { mat: 35, hrs: 0.5, label: k }
+    const bootMat = k === 'smart-thermostat' || k === 'zone-sensor' ? 18 : k === 'return-grille' ? 32 : 16
+    addLine('Terminals & Controls', `${p.label} (Rough-In Boot & Collar for Placed Grate)`, 'ea', qty, bootMat, qty * round2(p.hrs * 0.85))
+  }
 
   // 5. Fittings, Takeoffs, Mastic, Hangers, Pads/Disconnects & Secondary Pans scaled to actual equipment counts
-  if (totalDuctFt > 0 || eqCounts.size > 0) {
+  if (totalDuctFt > 0 || eqCounts.size > 0 || eqRoughInCounts.size > 0) {
     const takeoffs = Math.max(branchCount, totalDuctFt > 0 ? 2 : 0)
     const hangers = Math.ceil(totalDuctFt / 4)
     const masticGal = totalDuctFt > 0 ? Math.max(1, Math.ceil(totalDuctFt / 50)) : 0
     const outdoorCount =
       (eqCounts.get('heat-pump-condenser') ?? 0) +
+      (eqRoughInCounts.get('heat-pump-condenser') ?? 0) +
       (eqCounts.get('ac-condenser') ?? 0) +
-      (eqCounts.get('mini-split-outdoor') ?? 0)
-    let condensateUnitCount = 0
-    for (const [k, qty] of eqCounts) {
-      if (HVAC_EQUIPMENT_SPECS[k]?.needsCondensate) condensateUnitCount += qty
-    }
+      (eqRoughInCounts.get('ac-condenser') ?? 0) +
+      (eqCounts.get('mini-split-outdoor') ?? 0) +
+      (eqRoughInCounts.get('mini-split-outdoor') ?? 0)
     if (takeoffs > 0) {
       addLine('Fittings & Accessories', 'Start Collars & Manual Balancing Dampers', 'ea', takeoffs, 14, takeoffs * 0.15)
     }

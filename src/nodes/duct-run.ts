@@ -13,7 +13,7 @@ import {
   nodeType,
   objectId,
 } from '@pascal-app/core'
-import { Group } from 'three'
+import { Group, Mesh, MeshStandardMaterial } from 'three'
 import { z } from 'zod'
 import { buildDuctRunCad } from '../cad/ducts'
 import { hvacSystemColorMeta } from '../cad/materials'
@@ -24,6 +24,7 @@ import {
   resolveNodeLevelId,
 } from '../imc/framing-interop'
 import { extractWallSegments } from '../imc/routing'
+import { rectangularEquivalentDiameterIn } from '../imc/sizing'
 import type { DuctMaterial, DuctShape, HvacDuctSystem } from '../imc/tables'
 
 const Vec3Schema = z.tuple([z.number(), z.number(), z.number()])
@@ -57,8 +58,8 @@ export const HvacDuctRunNode = BaseNode.extend({
   system: HvacDuctSystemEnum.default('supply-branch'),
   shape: DuctShapeEnum.default('round'),
   material: DuctMaterialEnum.default('flex-r8'),
-  width: z.number().min(0.5).max(60).default(14),
-  height: z.number().min(0.5).max(48).default(8),
+  width: z.number().min(0.5).max(60).default(6),
+  height: z.number().min(0.5).max(48).default(6),
   diameter: z.number().min(0.5).max(36).default(6),
   airflowCfm: z.number().min(0).max(15000).default(115),
   velocityFpm: z.number().min(0).max(5000).default(580),
@@ -67,6 +68,8 @@ export const HvacDuctRunNode = BaseNode.extend({
   sourceNodeId: z.string().optional(),
   targetNodeId: z.string().optional(),
   showFramingClearances: z.boolean().default(true),
+  /** When true, render concealed wall/ceiling/crawlspace ductwork through opaque surfaces (X-Ray Ducts). */
+  xrayDuct: z.boolean().default(false),
   framingRevision: z.number().int().min(0).optional(),
 })
 
@@ -77,19 +80,35 @@ function normDir(a: readonly [number, number, number], b: readonly [number, numb
   const dy = (b[1] - a[1]) * sign
   const dz = (b[2] - a[2]) * sign
   const len = Math.hypot(dx, dy, dz)
-  return len < 1e-5 ? [0, 1, 0] : [dx / len, dy / len, dz / len]
+  return len < 1e-5 ? [0, 1, 0] : [dx / len || 0, dy / len || 0, dz / len || 0]
 }
 
 export function getHvacDuctRunPorts(node: HvacDuctRunNode): NodePort[] {
   const start = node.path[0]
   const end = node.path[node.path.length - 1]
   if (!start || !end) return []
-  const second = node.path[1] ?? end
-  const prev = node.path[node.path.length - 2] ?? start
+  let second = end
+  for (let i = 1; i < node.path.length; i++) {
+    const pt = node.path[i]!
+    if (Math.hypot(pt[0] - start[0], pt[1] - start[1], pt[2] - start[2]) >= 1e-5) {
+      second = pt
+      break
+    }
+  }
+  let prev = start
+  for (let i = node.path.length - 2; i >= 0; i--) {
+    const pt = node.path[i]!
+    if (Math.hypot(end[0] - pt[0], end[1] - pt[1], end[2] - pt[2]) >= 1e-5) {
+      prev = pt
+      break
+    }
+  }
   const sys = node.system === 'refrigerant-lineset' ? 'refrigerant' : node.system === 'condensate-drain' ? 'dwv' : 'hvac'
+  const portDiameter =
+    node.shape === 'rectangular' ? rectangularEquivalentDiameterIn(node.width, node.height) : node.diameter
   return [
-    { id: 'start', position: start, direction: normDir(start, second, -1), diameter: node.diameter, system: sys },
-    { id: 'end', position: end, direction: normDir(prev, end, 1), diameter: node.diameter, system: sys },
+    { id: 'start', position: start, direction: normDir(start, second, -1), diameter: portDiameter, system: sys },
+    { id: 'end', position: end, direction: normDir(prev, end, 1), diameter: portDiameter, system: sys },
   ]
 }
 
@@ -97,7 +116,7 @@ export function buildHvacDuctRunGeometry(node: HvacDuctRunNode, ctx: GeometryCon
   let clearances: ReturnType<typeof computeDuctFramingClearances> = []
   if (node.showFramingClearances && ctx && typeof ctx === 'object' && 'nodes' in ctx && ctx.nodes) {
     const record = ctx.nodes as unknown as Readonly<Record<string, SceneNodeLike>>
-    const levelId = resolveNodeLevelId(record, node as unknown as SceneNodeLike) ?? node.parentId ?? null
+    const levelId = resolveNodeLevelId(record, node as unknown as SceneNodeLike)
     const walls = extractWallSegments(record, levelId)
     const framingContext = extractHvacFramingContext(record, levelId)
     clearances = computeDuctFramingClearances({
@@ -112,7 +131,7 @@ export function buildHvacDuctRunGeometry(node: HvacDuctRunNode, ctx: GeometryCon
     })
   }
 
-  return buildDuctRunCad({
+  const group = buildDuctRunCad({
     id: node.id,
     path: node.path,
     system: node.system as HvacDuctSystem,
@@ -123,6 +142,33 @@ export function buildHvacDuctRunGeometry(node: HvacDuctRunNode, ctx: GeometryCon
     diameterIn: node.diameter,
     clearances,
   })
+
+  if (node.xrayDuct) {
+    const meta = hvacSystemColorMeta(node.system as HvacDuctSystem)
+    const emissiveHex = Number.parseInt(meta.hex.replace(/^#/, ''), 16)
+    group.traverse((obj) => {
+      if (!(obj instanceof Mesh)) return
+      obj.renderOrder = 28
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+      const cloned = mats.map((m) => {
+        if (!(m instanceof MeshStandardMaterial)) return m
+        const next = m.clone()
+        next.depthTest = false
+        next.depthWrite = false
+        next.transparent = true
+        next.opacity = 0.88
+        if (Number.isFinite(emissiveHex)) {
+          next.emissive.setHex(emissiveHex)
+          next.emissiveIntensity = 0.22
+        }
+        next.needsUpdate = true
+        return next
+      })
+      obj.material = Array.isArray(obj.material) ? cloned : cloned[0]!
+    })
+  }
+
+  return group
 }
 
 export function buildHvacDuctRunFloorplan(node: HvacDuctRunNode, ctx: GeometryContext): FloorplanGeometry {
@@ -180,6 +226,7 @@ export const hvacDuctRunRenderDefinition: NodeDefinition<typeof HvacDuctRunNode>
     frictionRateInWgPer100Ft: 0.08,
     insulationR: 8,
     showFramingClearances: true,
+    xrayDuct: false,
   }),
   capabilities: {
     selectable: { hitVolume: 'bbox' },
@@ -198,6 +245,7 @@ export const hvacDuctRunRenderDefinition: NodeDefinition<typeof HvacDuctRunNode>
       n.height,
       n.diameter,
       n.showFramingClearances,
+      n.xrayDuct ?? false,
       n.framingRevision ?? 0,
     ]),
   ports: getHvacDuctRunPorts,

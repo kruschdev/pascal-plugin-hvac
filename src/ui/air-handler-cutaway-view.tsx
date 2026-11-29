@@ -62,7 +62,7 @@ export default function AirHandlerCutawayView({
   const [webglError, setWebglError] = useState<string | null>(null)
 
   // Stable primitive branch signature avoids rebuilding the cutaway on unrelated scene edits while reflecting real branches
-  const branchSignature = branches.map((b) => `${b.side}:${b.label}:${b.cfm}:${b.diameterIn}`).join('|')
+  const branchSignature = JSON.stringify(branches)
   const branchesRef = useRef<ReadonlyArray<DuctBranchAssignment>>(branches)
   branchesRef.current = branches
 
@@ -71,7 +71,7 @@ export default function AirHandlerCutawayView({
     const el = containerRef.current
     if (!el) return
 
-    const width = Math.max(320, el.clientWidth || 520)
+    const width = Math.max(160, el.clientWidth || 520)
     const height = 340
 
     const scene = new Scene()
@@ -127,11 +127,13 @@ export default function AirHandlerCutawayView({
     renderer.domElement.addEventListener('pointerdown', onDown)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    window.addEventListener('blur', onUp)
 
     const resizeObs =
       typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
-            const w = Math.max(320, el.clientWidth || 520)
+            const w = Math.max(160, el.clientWidth || 520)
             camera.aspect = w / height
             camera.updateProjectionMatrix()
             renderer.setSize(w, height)
@@ -145,6 +147,8 @@ export default function AirHandlerCutawayView({
       renderer.domElement.removeEventListener('pointerdown', onDown)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onUp)
       if (modelRef.current) {
         scene.remove(modelRef.current)
         disposeGroup(modelRef.current)

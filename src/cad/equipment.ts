@@ -12,13 +12,45 @@ export function buildHvacEquipmentCad(params: {
   coolingTons?: number
   hasSecondaryDrainPan?: boolean
   orientation?: 'vertical' | 'horizontal'
+  roughInOnly?: boolean
 }): Group {
-  const { equipmentKind, coolingTons = 3, hasSecondaryDrainPan = true, orientation = 'vertical' } = params
+  const {
+    equipmentKind,
+    coolingTons = 3,
+    hasSecondaryDrainPan = true,
+    orientation = 'vertical',
+    roughInOnly = false,
+  } = params
   const pool = createHvacMaterialPool()
   const g = new Group()
   g.name = `hvac-equipment-${equipmentKind}`
 
-  const scale = coolingTons >= 4 ? 1.12 : coolingTons <= 2 ? 0.92 : 1.0
+  const safeTons = Number.isFinite(coolingTons) ? coolingTons : 3
+  const scale = safeTons >= 4 ? 1.12 : safeTons <= 2 ? 0.92 : 1.0
+
+  if (roughInOnly) {
+    if (equipmentKind === 'heat-pump-condenser' || equipmentKind === 'ac-condenser' || equipmentKind === 'mini-split-outdoor') {
+      const w = 0.8 * scale
+      for (const dz of [-0.08, 0.08]) {
+        const stub = new Mesh(new CylinderGeometry(0.015, 0.015, 0.14, 10), pool.copperBare)
+        stub.rotation.z = Math.PI / 2
+        stub.position.set(-w / 2 - 0.06, 0.24, dz)
+        g.add(stub)
+      }
+      return g
+    }
+    if (equipmentKind === 'range-hood' || equipmentKind === 'bath-exhaust-fan') {
+      const collarR = equipmentKind === 'range-hood' ? 0.078 : 0.052
+      const collar = new Mesh(new CylinderGeometry(collarR, collarR, 0.12, 14), pool.galvanizedSheet)
+      collar.position.y = 0.22
+      g.add(collar)
+      return g
+    }
+    const stub = new Mesh(new CylinderGeometry(0.02, 0.02, 0.14, 10), pool.galvanizedSheet)
+    stub.position.y = 0.2
+    g.add(stub)
+    return g
+  }
 
   if (equipmentKind === 'heat-pump-condenser' || equipmentKind === 'ac-condenser') {
     const w = 0.8 * scale

@@ -23,6 +23,7 @@ import { type HvacBomResult, buildHvacBom, formatHvacBomCsv } from './imc/pricin
 import {
   type HvacObstacle,
   collectSceneFramingClearances,
+  distancePointToSegment2D,
   extractHvacObstacles,
   extractWallSegments,
   resolveLevelHeightM,
@@ -98,6 +99,8 @@ export const hvacAgentOperations = {
       heatStripKw?: number
       refrigerant?: RefrigerantType
       occupancy?: OccupancyType
+      useDefaultMountHeight?: boolean
+      autoConnect?: boolean
     },
     ctx: AgentContext,
   ): {
@@ -108,6 +111,7 @@ export const hvacAgentOperations = {
       levelId: string
       electricalDemand: ElectricalPowerDemand
       gasBtuh: number
+      connectedDuctRunCount?: number
     }
     changes: HvacOpChanges
   } => {
@@ -121,15 +125,22 @@ export const hvacAgentOperations = {
     const heatStripKw = input.heatStripKw ?? (kind === 'air-handler' ? 10 : 0)
     const electricalDemand = getHvacEquipmentElectricalDemand({
       kind,
-      coolingTons: tons > 0 ? tons : 3,
+      coolingTons: tons,
       heatStripKw,
       occupancy: input.occupancy ?? 'residential',
     })
     const pos: [number, number, number] = [
       input.position[0],
-      input.position[1] === 0 && spec.defaultMountY > 0 ? spec.defaultMountY : input.position[1],
+      input.useDefaultMountHeight === true && input.position[1] === 0 && spec.defaultMountY > 0
+        ? spec.defaultMountY
+        : input.position[1],
       input.position[2],
     ]
+    const isHeatPump =
+      kind === 'heat-pump-condenser' ||
+      kind === 'mini-split-outdoor' ||
+      kind === 'mini-split-indoor' ||
+      kind === 'rooftop-package-unit'
     const heatingBtuh =
       kind === 'ac-condenser'
         ? 0
@@ -138,18 +149,11 @@ export const hvacAgentOperations = {
           : kind === 'gas-furnace-96'
             ? Math.round(gasBtuh * 0.96)
             : kind === 'air-handler'
-              ? tons > 0
-                ? Math.round(tons * 12000)
-                : Math.round(heatStripKw * 3412)
+              ? Math.round(heatStripKw * 3412)
               : tons > 0
                 ? Math.round(tons * 12000)
                 : 0
-    const isHeatPump =
-      kind === 'heat-pump-condenser' ||
-      kind === 'mini-split-outdoor' ||
-      kind === 'mini-split-indoor' ||
-      kind === 'rooftop-package-unit' ||
-      kind === 'air-handler'
+    const needsCondensate = kind === 'gas-furnace-80' ? tons > 0 : spec.needsCondensate
     const nodeName = input.name ?? spec.label
     const node = {
       object: 'node',
@@ -170,15 +174,113 @@ export const hvacAgentOperations = {
       seer2: tons > 0 ? 15.2 : 0,
       hspf2: tons > 0 && isHeatPump ? 7.5 : 0,
       refrigerant: input.refrigerant ?? 'R-454B',
-      hasSecondaryDrainPan: spec.needsCondensate,
-      hasFloatSwitch: spec.needsCondensate,
+      hasSecondaryDrainPan: needsCondensate,
+      hasFloatSwitch: needsCondensate,
       hasDisconnectWithinSight: true,
       electricalDemand,
     } as unknown as AnyNode
 
+    const created: Array<{ node: AnyNode; parentId: string }> = [{ node, parentId: levelId }]
+    let connectedDuctRunCount = 0
+
+    if (
+      input.autoConnect === true &&
+      (kind === 'heat-pump-condenser' || kind === 'ac-condenser' || kind === 'mini-split-outdoor')
+    ) {
+      const record = asRecord(nodes)
+      const linkedIndoorIds = new Set<string>()
+      for (const n of Object.values(record)) {
+        if (n.type === 'hvac:duct-run' && n.system === 'refrigerant-lineset' && belongsToLevel(record, n, levelId)) {
+          if (typeof n.sourceNodeId === 'string') linkedIndoorIds.add(n.sourceNodeId)
+          if (typeof n.targetNodeId === 'string') linkedIndoorIds.add(n.targetNodeId)
+        }
+      }
+      const isMiniSplit = kind === 'mini-split-outdoor'
+      const indoorCandidates = Object.values(record).filter((n) => {
+        if (!belongsToLevel(record, n, levelId) || !Array.isArray(n.position) || n.position.length < 3) return false
+        if (isMiniSplit) {
+          return (
+            (n.type === 'hvac:equipment' && n.equipmentKind === 'mini-split-indoor') ||
+            (n.type === 'hvac:terminal' && n.terminalKind === 'mini-split-wall-head')
+          )
+        }
+        return (
+          n.type === 'hvac:equipment' &&
+          (n.equipmentKind === 'air-handler' ||
+            n.equipmentKind === 'gas-furnace-96' ||
+            n.equipmentKind === 'gas-furnace-80')
+        )
+      })
+      indoorCandidates.sort((a, b) => {
+        const aLinked = linkedIndoorIds.has(a.id) ? 1 : 0
+        const bLinked = linkedIndoorIds.has(b.id) ? 1 : 0
+        if (aLinked !== bLinked) return aLinked - bLinked
+        const da = Math.hypot(Number(a.position![0]) - pos[0], Number(a.position![2]) - pos[2])
+        const db = Math.hypot(Number(b.position![0]) - pos[0], Number(b.position![2]) - pos[2])
+        return da - db
+      })
+      const indoorMatch = indoorCandidates[0]
+      if (indoorMatch && Array.isArray(indoorMatch.position)) {
+        const obstacles = extractHvacObstacles(record, levelId)
+        const levelH = resolveLevelHeightM(record, levelId)
+        const isWallHead =
+          indoorMatch.type === 'hvac:terminal' || indoorMatch.equipmentKind === 'mini-split-indoor'
+        const fromPt: Vec3 = [
+          Number(indoorMatch.position[0]),
+          Number(indoorMatch.position[1]) + (isWallHead ? 0 : 0.95),
+          Number(indoorMatch.position[2]),
+        ]
+        const toPt: Vec3 = [pos[0], pos[1] + 0.25, pos[2]]
+        const r = routeHvacDuctRun({
+          from: fromPt,
+          to: toPt,
+          plenumY: levelH + 0.25,
+          ductHalfSpanM: 0.03,
+          allowDiagonalBranch: false,
+          obstacles,
+        })
+        const ductId = deterministicId('hvacduct', nodes)
+        created.push({
+          node: {
+            object: 'node',
+            id: ductId,
+            type: 'hvac:duct-run',
+            name: `Refrigerant Lineset (${input.refrigerant ?? 'R-454B'})`,
+            parentId: levelId,
+            visible: true,
+            metadata: {},
+            path: r.path,
+            system: 'refrigerant-lineset',
+            shape: 'round',
+            material: 'insulated-copper',
+            width: 2,
+            height: 2,
+            diameter: 2,
+            airflowCfm: 0,
+            velocityFpm: 0,
+            frictionRateInWgPer100Ft: 0,
+            insulationR: 4,
+            sourceNodeId: indoorMatch.id,
+            targetNodeId: id,
+            showFramingClearances: true,
+          } as unknown as AnyNode,
+          parentId: levelId,
+        })
+        connectedDuctRunCount = 1
+      }
+    }
+
     return {
-      result: { nodeId: id, name: nodeName, equipmentKind: kind, levelId, electricalDemand, gasBtuh },
-      changes: { create: [{ node, parentId: levelId }] },
+      result: {
+        nodeId: id,
+        name: nodeName,
+        equipmentKind: kind,
+        levelId,
+        electricalDemand,
+        gasBtuh,
+        ...(input.autoConnect ? { connectedDuctRunCount } : {}),
+      },
+      changes: { create: created },
     }
   },
 
@@ -244,10 +346,21 @@ export const hvacAgentOperations = {
       roomName?: string
       designCfm?: number
       neckSizeIn?: number
+      useDefaultMountHeight?: boolean
+      autoConnect?: boolean
+      occupancy?: OccupancyType
+      plenumLocation?: DuctPlenumLocation
     },
     ctx: AgentContext,
   ): {
-    result: { nodeId: string; name: string; terminalKind: HvacTerminalKind; designCfm: number; neckSizeIn: number }
+    result: {
+      nodeId: string
+      name: string
+      terminalKind: HvacTerminalKind
+      designCfm: number
+      neckSizeIn: number
+      connectedDuctRunCount?: number
+    }
     changes: HvacOpChanges
   } => {
     const levelId = resolveLevelId(nodes, input.levelId, ctx)
@@ -257,7 +370,9 @@ export const hvacAgentOperations = {
     const id = deterministicId('hvacterm', nodes)
     const pos: [number, number, number] = [
       input.position[0],
-      input.position[1] === 0 && spec.defaultMountY > 0 ? spec.defaultMountY : input.position[1],
+      input.useDefaultMountHeight === true && input.position[1] === 0 && spec.defaultMountY > 0
+        ? spec.defaultMountY
+        : input.position[1],
       input.position[2],
     ]
     const cfm = input.designCfm ?? spec.defaultCfm
@@ -280,9 +395,172 @@ export const hvacAgentOperations = {
       throwFt: cfm > 0 ? Math.min(18, Math.max(6, Math.round(cfm / 12))) : 0,
     } as unknown as AnyNode
 
+    const created: Array<{ node: AnyNode; parentId: string }> = [{ node, parentId: levelId }]
+    let connectedDuctRunCount = 0
+
+    const isSupply =
+      kind === 'supply-floor-register' || kind === 'supply-wall-register' || kind === 'supply-ceiling-diffuser'
+    const isReturn = kind === 'return-grille'
+    const isMiniSplitHead = kind === 'mini-split-wall-head'
+    if (input.autoConnect === true && isMiniSplitHead) {
+      const record = asRecord(nodes)
+      const outdoorUnits = Object.values(record)
+        .filter(
+          (n) =>
+            n.type === 'hvac:equipment' &&
+            n.equipmentKind === 'mini-split-outdoor' &&
+            belongsToLevel(record, n, levelId) &&
+            Array.isArray(n.position) &&
+            n.position.length >= 3,
+        )
+        .sort(
+          (a, b) =>
+            Math.hypot(Number(a.position![0]) - pos[0], Number(a.position![2]) - pos[2]) -
+            Math.hypot(Number(b.position![0]) - pos[0], Number(b.position![2]) - pos[2]),
+        )
+      const outdoor = outdoorUnits[0]
+      if (outdoor && Array.isArray(outdoor.position)) {
+        const obstacles = extractHvacObstacles(record, levelId)
+        const levelH = resolveLevelHeightM(record, levelId)
+        const r = routeHvacDuctRun({
+          from: [Number(outdoor.position[0]), Number(outdoor.position[1]) + 0.25, Number(outdoor.position[2])],
+          to: pos,
+          plenumY: Math.min(levelH - 0.18, pos[1] + 0.15),
+          ductHalfSpanM: 0.03,
+          allowDiagonalBranch: false,
+          obstacles,
+        })
+        const ductId = deterministicId('hvacduct', nodes)
+        created.push({
+          node: {
+            object: 'node',
+            id: ductId,
+            type: 'hvac:duct-run',
+            name: `Mini-Split Lineset (${input.roomName ?? 'Room'})`,
+            parentId: levelId,
+            visible: true,
+            metadata: {},
+            path: r.path,
+            system: 'refrigerant-lineset',
+            shape: 'round',
+            material: 'insulated-copper',
+            width: 2,
+            height: 2,
+            diameter: 2,
+            airflowCfm: 0,
+            velocityFpm: 0,
+            frictionRateInWgPer100Ft: 0,
+            insulationR: 4,
+            sourceNodeId: outdoor.id,
+            targetNodeId: id,
+            showFramingClearances: true,
+          } as unknown as AnyNode,
+          parentId: levelId,
+        })
+        connectedDuctRunCount = 1
+      }
+    } else if (input.autoConnect === true && (isSupply || isReturn)) {
+      const record = asRecord(nodes)
+      const levelH = resolveLevelHeightM(record, levelId)
+      const explicitPlenumLoc = input.plenumLocation
+      const plenumLoc = explicitPlenumLoc ?? 'attic'
+      const defaultPlenumY = plenumLoc === 'attic' ? levelH + 0.28 : plenumLoc === 'conditioned-soffit' ? levelH - 0.22 : -0.26
+      const targetSys = isSupply ? 'supply-trunk' : 'return-trunk'
+      let bestTap: Vec3 | null = null
+      let bestSourceId: string | undefined
+      let bestDist = Infinity
+      let tappedExistingTrunk = false
+      for (const n of Object.values(record)) {
+        if (!belongsToLevel(record, n, levelId)) continue
+        if (n.type === 'hvac:duct-run' && n.system === targetSys && Array.isArray(n.path) && n.path.length >= 2) {
+          const pts = n.path as Vec3[]
+          for (let i = 1; i < pts.length; i++) {
+            const a = pts[i - 1]!
+            const b = pts[i]!
+            const proj = distancePointToSegment2D(pos[0], pos[2], a[0], a[2], b[0], b[2])
+            if (proj.dist < bestDist) {
+              bestDist = proj.dist
+              const tapY = Math.round((a[1] + (b[1] - a[1]) * proj.t) * 100) / 100
+              bestTap = [Math.round(proj.closestX * 100) / 100, tapY, Math.round(proj.closestZ * 100) / 100]
+              bestSourceId = n.id
+              tappedExistingTrunk = true
+            }
+          }
+        }
+      }
+      if (!bestTap) {
+        const ahu = Object.values(record).find(
+          (n) =>
+            n.type === 'hvac:equipment' &&
+            belongsToLevel(record, n, levelId) &&
+            (n.equipmentKind === 'air-handler' ||
+              n.equipmentKind === 'gas-furnace-96' ||
+              n.equipmentKind === 'gas-furnace-80') &&
+            Array.isArray(n.position) &&
+            n.position.length >= 3,
+        )
+        if (ahu && Array.isArray(ahu.position)) {
+          bestTap = [Number(ahu.position[0]), defaultPlenumY, Number(ahu.position[2])]
+          bestSourceId = ahu.id
+        }
+      }
+      if (bestTap) {
+        const effPlenumY = tappedExistingTrunk ? bestTap[1] : defaultPlenumY
+        const inAttic = effPlenumY >= levelH + 0.05
+        const effCfm = Math.max(40, cfm)
+        const occ = input.occupancy ?? 'residential'
+        const mat: DuctMaterial = inAttic ? 'flex-r8' : 'flex-r6'
+        const sized = sizeDuctForCfm({ cfm: effCfm, shape: 'round', material: mat, isTrunk: false, isReturn, occupancy: occ })
+        const obstacles = extractHvacObstacles(record, levelId)
+        const r = routeHvacDuctRun({
+          from: isSupply ? bestTap : pos,
+          to: isSupply ? pos : bestTap,
+          plenumY: effPlenumY,
+          ductHalfSpanM: Math.max(0.08, (sized.diameterIn * 0.0254) / 2),
+          allowDiagonalBranch: false,
+          obstacles,
+        })
+        const ductId = deterministicId('hvacduct', nodes)
+        created.push({
+          node: {
+            object: 'node',
+            id: ductId,
+            type: 'hvac:duct-run',
+            name: `${sized.diameterIn}" ${isReturn ? 'Return' : 'Supply'} Branch (${input.roomName ?? 'Room'}, ${effCfm} CFM)`,
+            parentId: levelId,
+            visible: true,
+            metadata: {},
+            path: r.path,
+            system: isReturn ? 'return-branch' : 'supply-branch',
+            shape: 'round',
+            material: mat,
+            width: Math.max(2, sized.diameterIn),
+            height: Math.max(2, sized.diameterIn),
+            diameter: sized.diameterIn,
+            airflowCfm: effCfm,
+            velocityFpm: sized.velocityFpm,
+            frictionRateInWgPer100Ft: sized.frictionRateInWgPer100Ft,
+            insulationR: inAttic ? 8 : 6,
+            sourceNodeId: isSupply ? bestSourceId : id,
+            targetNodeId: isSupply ? id : bestSourceId,
+            showFramingClearances: true,
+          } as unknown as AnyNode,
+          parentId: levelId,
+        })
+        connectedDuctRunCount = 1
+      }
+    }
+
     return {
-      result: { nodeId: id, name: nodeName, terminalKind: kind, designCfm: cfm, neckSizeIn },
-      changes: { create: [{ node, parentId: levelId }] },
+      result: {
+        nodeId: id,
+        name: nodeName,
+        terminalKind: kind,
+        designCfm: cfm,
+        neckSizeIn,
+        ...(input.autoConnect ? { connectedDuctRunCount } : {}),
+      },
+      changes: { create: created },
     }
   },
 
@@ -301,6 +579,7 @@ export const hvacAgentOperations = {
       diameter?: number
       airflowCfm?: number
       insulationR?: number
+      occupancy?: OccupancyType
       plenumLocation?: DuctPlenumLocation
     },
     ctx: AgentContext,
@@ -332,16 +611,32 @@ export const hvacAgentOperations = {
             ? 'galvanized-sheet'
             : 'flex-r8')
 
+    const occupancy: OccupancyType = input.occupancy ?? 'residential'
     const cfm = input.airflowCfm ?? (system === 'refrigerant-lineset' || system === 'condensate-drain' ? 0 : isTrunk ? 1000 : 120)
-    const autoSized = cfm > 0 ? sizeDuctForCfm({ cfm, shape, material, isTrunk, isReturn }) : null
+    const autoSized = cfm > 0 ? sizeDuctForCfm({ cfm, shape, material, system, isTrunk, isReturn, occupancy }) : null
     const defaultRoundIn = system === 'condensate-drain' ? 0.75 : system === 'refrigerant-lineset' ? 2 : 6
-    const width = input.width ?? (shape === 'rectangular' ? (autoSized?.widthIn ?? 16) : (input.diameter ?? autoSized?.diameterIn ?? defaultRoundIn))
-    const height = input.height ?? (shape === 'rectangular' ? (autoSized?.heightIn ?? 8) : width)
     const diameter = input.diameter ?? (shape === 'round' ? (autoSized?.diameterIn ?? defaultRoundIn) : (autoSized?.diameterIn ?? 12))
+    const width =
+      input.width ??
+      (shape === 'rectangular' ? (autoSized?.widthIn ?? 16) : Math.max(2, diameter))
+    const height =
+      input.height ??
+      (shape === 'rectangular' ? (autoSized?.heightIn ?? 8) : Math.max(2, diameter))
 
     const hyd =
       cfm > 0
-        ? calculateDuctHydraulics({ cfm, shape, diameterIn: diameter, widthIn: width, heightIn: height, material, isTrunk, isReturn })
+        ? calculateDuctHydraulics({
+            cfm,
+            shape,
+            diameterIn: diameter,
+            widthIn: width,
+            heightIn: height,
+            material,
+            system,
+            isTrunk,
+            isReturn,
+            occupancy,
+          })
         : null
 
     const obstacles = extractHvacObstacles(record, levelId)
@@ -448,6 +743,7 @@ export const hvacAgentOperations = {
       includeErv?: boolean
       includeExhaustFans?: boolean
       clearExisting?: boolean
+      syncOnly?: boolean
     },
     ctx: AgentContext,
   ): {
@@ -467,9 +763,10 @@ export const hvacAgentOperations = {
     const levelId = resolveLevelId(nodes, input.levelId, ctx)
     if (!levelId) refuse('level_not_found', 'No level found in scene to auto-populate HVAC.')
 
+    const syncOnly = input.syncOnly === true
     const deleteIds: string[] = []
     const baseNodes: Record<string, SceneNodeLike> = { ...asRecord(nodes) }
-    if (input.clearExisting !== false) {
+    if (!syncOnly && input.clearExisting !== false) {
       for (const [id, n] of Object.entries(baseNodes)) {
         if (n.type.startsWith('hvac:') && belongsToLevel(baseNodes, n, levelId)) {
           deleteIds.push(id)
@@ -488,6 +785,7 @@ export const hvacAgentOperations = {
       refrigerant: input.refrigerant,
       includeErv: input.includeErv,
       includeExhaustFans: input.includeExhaustFans,
+      syncOnly,
     })
 
     const created: Array<{ node: AnyNode; parentId: string }> = []
@@ -608,7 +906,7 @@ export const hvacAgentOperations = {
       laborRateUsd: input.laborRateUsd ?? 120,
       materialMarkupPct: input.materialMarkupPct ?? 0,
       salesTaxPct: input.salesTaxPct ?? 0,
-      includeInsulation: input.includeInsulation ?? false,
+      includeInsulation: input.includeInsulation ?? true,
       schedule,
     })
     const clearances = collectSceneFramingClearances(record)

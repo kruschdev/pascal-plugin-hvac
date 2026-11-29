@@ -32,6 +32,10 @@ import {
   getHvacEquipmentElectricalDemand,
 } from './framing-interop'
 import {
+  type DetectedFurnishingHvacItem,
+  detectFurnishingHvacItems,
+} from './furnishings-interop'
+import {
   type AtticRoofEnvelope,
   type DuctClashMargin,
   type HvacLegalCavityContext,
@@ -47,12 +51,15 @@ import {
   extractRoomPolygons,
   extractWallSegments,
   findNearestExteriorWallPoints,
+  isOpenConceptLivingKitchenRoom,
   isPointInsideBuildingFootprint,
   minRoofYOverFootprint,
   pathClearOfRoof,
+  pathCrossesAnyPolygon2D,
   pointInPolygon2D,
   resolveLevelHeightM,
   resolveLowerWalledLevels,
+  roomHasKitchenZone,
   routeCondensateDrain,
   routeHvacDuctRun,
   safeRoofCorridorHalfWidth,
@@ -106,6 +113,8 @@ export type HvacAutoPopulateOptions = {
   includeErv?: boolean
   includeExhaustFans?: boolean
   secondaryWingSystem?: 'auto' | 'ducted' | 'mini-split'
+  /** Incremental mode: adopt newly placed unlinked furnishing/catalog grates & equipment and route ducts to existing trunks without wiping existing HVAC nodes. */
+  syncOnly?: boolean
 }
 
 export type WingPartitionZone = {
@@ -147,6 +156,9 @@ export type PlannedHvacEquipmentSpec = {
   orientation?: 'vertical' | 'horizontal'
   heightM?: number
   electricalDemand: ElectricalPowerDemand
+  furnishingSourceId?: string
+  catalogSku?: string
+  roughInOnly?: boolean
 }
 
 export type PlannedHvacPlenumSpec = {
@@ -174,6 +186,9 @@ export type PlannedHvacTerminalSpec = {
   designCfm: number
   neckSizeIn: number
   throwFt: number
+  furnishingSourceId?: string
+  catalogSku?: string
+  roughInOnly?: boolean
 }
 
 export type PlannedHvacDuctRunSpec = {
@@ -1812,7 +1827,7 @@ export function planHvacAutoPopulate(
 
   const bedrooms = Math.max(1, rooms.filter((r) => r.category === 'bedroom').length)
   const bathrooms = rooms.filter((r) => r.category === 'bathroom').length
-  const hasKitchen = rooms.some((r) => r.category === 'kitchen')
+  const hasKitchen = rooms.some((r) => roomHasKitchenZone(r))
   const ventilation = calculateAshrae622Ventilation({
     conditionedSqft: Math.max(400, load.conditionedSqft),
     bedrooms,
@@ -1941,8 +1956,27 @@ export function planHvacAutoPopulate(
   }
 
   const prohibitedReturnCats = IMC_PROHIBITED_RETURN_CATEGORIES
-  const prohibitedReturnRooms = rooms.filter((r) => prohibitedReturnCats.has(r.category) && r.category !== 'attic')
+  const prohibitedReturnRooms = rooms.filter(
+    (r) => prohibitedReturnCats.has(r.category) && r.category !== 'attic' && !isOpenConceptLivingKitchenRoom(r.name, r.category),
+  )
   const prohibitedReturnPolygons = prohibitedReturnRooms.map((r) => r.polygon)
+  const garagePolygons = rooms.filter((r) => r.category === 'garage').map((r) => r.polygon)
+  const segmentCrossesPolygons2D = (
+    x0: number,
+    z0: number,
+    x1: number,
+    z1: number,
+    polys: ReadonlyArray<ReadonlyArray<readonly [number, number]>>,
+  ): boolean => pathCrossesAnyPolygon2D([[x0, 0, z0], [x1, 0, z1]], polys, 0.25)
+  const pathCrossesPolygons2D = (
+    path: ReadonlyArray<Vec3>,
+    polys: ReadonlyArray<ReadonlyArray<readonly [number, number]>>,
+  ): boolean => pathCrossesAnyPolygon2D(path, polys, 0.25)
+
+  const detectedFurnishingItems = detectFurnishingHvacItems(nodes, levelId)
+  const adoptedFurnishingIds = new Set<string>()
+  const isInsideAnyGarage = (x: number, z: number): boolean =>
+    garagePolygons.some((poly) => pointInPolygon2D(x, z, poly))
 
   // Single-source IECC R403.3.1 conservative placement check (`levelH + 0.05 - 0.07 = levelH - 0.02`, INV-MEP-08)
   const effectiveDuctR = (path: ReadonlyArray<Vec3>): number =>
@@ -1956,6 +1990,390 @@ export function planHvacAutoPopulate(
     )
       ? Math.max(ductR, zoneMeta.ieccAtticDuctR)
       : ductR
+
+  // Incremental Sync-Only Mode: adopt newly placed unlinked furnishing/catalog grates & equipment
+  // and route ducts/linesets to existing trunks/plenums/AHUs without wiping existing HVAC nodes.
+  if (options.syncOnly === true) {
+    const linkedSourceIds = new Set<string>()
+    const existingSupplyTrunks: Array<{ id: string; path: Vec3[] }> = []
+    const existingReturnTrunks: Array<{ id: string; path: Vec3[] }> = []
+    const existingAhus: Array<{ id: string; position: Vec3 }> = []
+    for (const n of all) {
+      if (!belongsToLevel(nodes, n, levelId)) continue
+      if (typeof n.furnishingSourceId === 'string' && n.furnishingSourceId) {
+        linkedSourceIds.add(n.furnishingSourceId)
+      }
+      if (n.type === 'hvac:duct-run' && Array.isArray(n.path) && n.path.length >= 2) {
+        if (n.system === 'supply-trunk') existingSupplyTrunks.push({ id: n.id, path: n.path as Vec3[] })
+        else if (n.system === 'return-trunk') existingReturnTrunks.push({ id: n.id, path: n.path as Vec3[] })
+      }
+      if (
+        n.type === 'hvac:equipment' &&
+        (n.equipmentKind === 'air-handler' || n.equipmentKind === 'gas-furnace-96' || n.equipmentKind === 'gas-furnace-80') &&
+        Array.isArray(n.position) &&
+        n.position.length >= 3
+      ) {
+        existingAhus.push({ id: n.id, position: [Number(n.position[0]), Number(n.position[1]), Number(n.position[2])] })
+      }
+    }
+
+    const syncEquipment: PlannedHvacEquipmentSpec[] = []
+    const syncTerminals: PlannedHvacTerminalSpec[] = []
+    const syncDuctRuns: PlannedHvacDuctRunSpec[] = []
+    const syncExistingHoods: Array<readonly [number, number]> = []
+    for (const n of all) {
+      if (
+        n.type === 'hvac:equipment' &&
+        n.equipmentKind === 'range-hood' &&
+        belongsToLevel(nodes, n, levelId) &&
+        Array.isArray(n.position) &&
+        n.position.length >= 3
+      ) {
+        syncExistingHoods.push([Number(n.position[0]), Number(n.position[2])])
+      }
+    }
+    const syncUseTrueAttic =
+      plenumLocation === 'attic' && systemType !== 'rooftop-package' && roofEnvelope.hasRoofAbove
+    const syncFlatSoffitMarginM = 0.08
+    const syncPlenumY = syncUseTrueAttic
+      ? round2(levelH + ceilingJoistClearM + 0.14)
+      : plenumLocation === 'attic' || plenumLocation === 'conditioned-soffit'
+        ? round2(levelH - 0.22)
+        : -0.26
+
+    const nearestPointOnTrunk3D = (spine: ReadonlyArray<Vec3>, x: number, z: number): Vec3 => {
+      let best: Vec3 = [spine[0]![0], spine[0]![1], spine[0]![2]]
+      let bestDist = Infinity
+      for (let i = 1; i < spine.length; i++) {
+        const a = spine[i - 1]!
+        const b = spine[i]!
+        const res = distancePointToSegment2D(x, z, a[0], a[2], b[0], b[2])
+        if (res.dist < bestDist) {
+          bestDist = res.dist
+          best = [round2(res.closestX), round2(a[1] + (b[1] - a[1]) * res.t), round2(res.closestZ)]
+        }
+      }
+      return best
+    }
+
+    const nextSyncId = (prefix: string) => {
+      let idx = 1
+      while (
+        nodes[`${prefix}_sync_${idx}`] ||
+        syncEquipment.some((e) => e.id === `${prefix}_sync_${idx}`) ||
+        syncTerminals.some((t) => t.id === `${prefix}_sync_${idx}`) ||
+        syncDuctRuns.some((d) => d.id === `${prefix}_sync_${idx}`)
+      ) {
+        idx += 1
+      }
+      return `${prefix}_sync_${idx}`
+    }
+
+    const routeSyncedExhaust = (eqId: string, eqPos: Vec3, ek: 'range-hood' | 'bath-exhaust-fan', roomLabel: string) => {
+      const exCfm = ek === 'range-hood' ? 250 : 80
+      const exMat = ek === 'range-hood' ? IMC_RULE_THRESHOLDS.rangeHoodRequiredMaterial : 'galvanized-sheet'
+      const exSized = sizeDuctForCfm({ cfm: exCfm, shape: 'round', material: exMat, occupancy })
+      const exDiam = Math.max(ek === 'range-hood' ? 6 : 4, exSized.diameterIn)
+      const exHalf = Math.max(0.06, (exDiam * 0.0254) / 2)
+      const exMaxY = maxPlenumYFor(exHalf)
+      const exPlenumY = syncUseTrueAttic
+        ? round2(Math.min(levelH + ceilingJoistClearM + exHalf + 0.04, exMaxY ?? levelH + ceilingJoistClearM + exHalf + 0.04))
+        : round2(levelH - Math.max(0.16, exHalf + 0.06))
+      const snaps =
+        walls.length > 0
+          ? findNearestExteriorWallPoints({
+              origin: [eqPos[0], eqPos[2]],
+              walls,
+              rooms: rawRooms,
+              outwardOffsetM: 0.14,
+              cornerInsetM: 0.35,
+              extraOffsetsM: [],
+            })
+          : []
+      const exitXz: readonly [number, number] =
+        snaps.length > 0 ? snaps[0]!.point : [round2(bounds.maxX + 0.14), eqPos[2]]
+      const exitY = round2(Math.min(exPlenumY, levelH - 0.16))
+      const startPt: Vec3 = [eqPos[0], round2(eqPos[1] + (ek === 'range-hood' ? 0.25 : 0.06)), eqPos[2]]
+      const route = routeHvacDuctRun({
+        from: startPt,
+        to: [exitXz[0], exitY, exitXz[1]],
+        plenumY: exPlenumY,
+        maxPlenumY: exMaxY,
+        ductHalfSpanM: exHalf,
+        allowDiagonalBranch: false,
+        obstacles,
+        roofEnvelope: atticRoof,
+        interiorCorridorSpines,
+        cavityContext,
+        plenumLocation,
+      })
+      syncDuctRuns.push({
+        id: nextSyncId('hvacduct'),
+        name:
+          ek === 'range-hood'
+            ? `${exDiam}" Rigid Kitchen Range Hood Exhaust (${roomLabel}, IMC 505.4)`
+            : `${exDiam}" Bath Exhaust Duct (${roomLabel}, IMC 501.3)`,
+        system: 'exhaust-duct',
+        shape: 'round',
+        material: exMat,
+        width: exDiam,
+        height: exDiam,
+        diameter: exDiam,
+        path: route.path,
+        airflowCfm: exCfm,
+        velocityFpm: exSized.velocityFpm,
+        frictionRateInWgPer100Ft: exSized.frictionRateInWgPer100Ft,
+        insulationR: effectiveDuctR(route.path),
+        sourceNodeId: eqId,
+        showFramingClearances: true,
+      })
+    }
+
+    for (const item of detectedFurnishingItems) {
+      if (linkedSourceIds.has(item.sourceId)) continue
+      const containingRoom = rooms.find((r) => pointInPolygon2D(item.position[0], item.position[2], r.polygon))
+      const inGarage = isInsideAnyGarage(item.position[0], item.position[2]) || containingRoom?.category === 'garage'
+
+      if (item.role.role === 'terminal') {
+        const tk = item.role.terminalKind
+        const isSupplyOrReturn =
+          tk === 'supply-floor-register' ||
+          tk === 'supply-wall-register' ||
+          tk === 'supply-ceiling-diffuser' ||
+          tk === 'return-grille' ||
+          tk === 'transfer-grille'
+        if (inGarage && isSupplyOrReturn) continue
+        if (
+          tk === 'return-grille' &&
+          prohibitedReturnPolygons.some((poly) => pointInPolygon2D(item.position[0], item.position[2], poly))
+        ) {
+          continue
+        }
+
+        const termId = nextSyncId('hvacterm')
+        const roomLabel = containingRoom?.name ?? item.roomName ?? 'Living Room'
+        const cfm = item.role.defaultCfm
+        const neckIn = item.role.defaultNeckIn
+        syncTerminals.push({
+          id: termId,
+          name: `${item.role.label}${item.role.sku ? ` [${item.role.sku}]` : ''}`,
+          terminalKind: tk,
+          position: item.position,
+          rotation: item.rotation,
+          roomName: roomLabel,
+          designCfm: cfm,
+          neckSizeIn: neckIn,
+          throwFt: cfm > 0 ? Math.min(16, Math.max(6, Math.round(cfm / 12))) : 0,
+          furnishingSourceId: item.sourceId,
+          catalogSku: item.role.sku,
+          roughInOnly: true,
+        })
+
+        const isSupply =
+          tk === 'supply-floor-register' || tk === 'supply-wall-register' || tk === 'supply-ceiling-diffuser'
+        const isReturn = tk === 'return-grille'
+        const targetTrunks = isSupply ? existingSupplyTrunks : isReturn ? existingReturnTrunks : []
+        let tapPt: Vec3 | null = null
+        let sourceTrunkId: string | undefined
+        if (targetTrunks.length > 0) {
+          let bestDist = Infinity
+          for (const tr of targetTrunks) {
+            const pt = nearestPointOnTrunk3D(tr.path, item.position[0], item.position[2])
+            const d = Math.hypot(pt[0] - item.position[0], pt[2] - item.position[2])
+            if (d < bestDist) {
+              bestDist = d
+              tapPt = pt
+              sourceTrunkId = tr.id
+            }
+          }
+        } else if ((isSupply || isReturn) && existingAhus.length > 0) {
+          const ahu = existingAhus[0]!
+          tapPt = [ahu.position[0], syncPlenumY, ahu.position[2]]
+          sourceTrunkId = ahu.id
+        }
+
+        if (tapPt && (isSupply || isReturn)) {
+          const branchCfm = Math.max(40, cfm)
+          const sized = sizeDuctForCfm({
+            cfm: branchCfm,
+            shape: 'round',
+            material: ductR >= 8 ? 'flex-r8' : 'flex-r6',
+            isTrunk: false,
+            isReturn,
+            occupancy,
+          })
+          const halfSpan = Math.max(0.08, (sized.diameterIn * 0.0254) / 2)
+          const branchMaxY = maxPlenumYFor(halfSpan)
+          const soffitCapY = round2(levelH - halfSpan - syncFlatSoffitMarginM)
+          const effPlenumY = syncUseTrueAttic
+            ? Math.min(tapPt[1], branchMaxY ?? tapPt[1])
+            : Math.min(tapPt[1], soffitCapY, branchMaxY ?? soffitCapY)
+          const termEndPt: Vec3 =
+            !syncUseTrueAttic && item.position[1] > soffitCapY
+              ? [item.position[0], soffitCapY, item.position[2]]
+              : item.position
+          const route = routeHvacDuctRun({
+            from: isSupply ? tapPt : termEndPt,
+            to: isSupply ? termEndPt : tapPt,
+            plenumY: effPlenumY,
+            maxPlenumY: syncUseTrueAttic ? branchMaxY : Math.min(soffitCapY, branchMaxY ?? soffitCapY),
+            ductHalfSpanM: halfSpan,
+            allowDiagonalBranch: false,
+            obstacles,
+            xzBounds: indoorBounds,
+            roofEnvelope: atticRoof,
+            footprintContains,
+            interiorCorridorSpines,
+            cavityContext,
+            plenumLocation,
+          })
+          const hitsGarage =
+            garagePolygons.length > 0 && pathCrossesAnyPolygon2D(route.path, garagePolygons, 0.25, levelH + 0.05)
+          syncDuctRuns.push({
+            id: nextSyncId('hvacduct'),
+            name: `${sized.diameterIn}" ${isReturn ? 'Return' : 'Supply'} Branch (${roomLabel}, ${branchCfm} CFM)`,
+            system: isReturn ? 'return-branch' : 'supply-branch',
+            shape: 'round',
+            material: hitsGarage ? 'galvanized-sheet' : ductR >= 8 ? 'flex-r8' : 'flex-r6',
+            width: sized.diameterIn,
+            height: sized.diameterIn,
+            diameter: sized.diameterIn,
+            path: route.path,
+            airflowCfm: branchCfm,
+            velocityFpm: sized.velocityFpm,
+            frictionRateInWgPer100Ft: sized.frictionRateInWgPer100Ft,
+            insulationR: effectiveDuctR(route.path),
+            sourceNodeId: isSupply ? sourceTrunkId : termId,
+            targetNodeId: isSupply ? termId : sourceTrunkId,
+            showFramingClearances: true,
+          })
+        }
+      } else if (item.role.role === 'kitchen-range') {
+        const covered = syncExistingHoods.some(
+          ([hx, hz]) => Math.hypot(hx - item.position[0], hz - item.position[2]) <= 1.25,
+        )
+        if (covered) continue
+        const hoodId = nextSyncId('hvaceq')
+        const hoodY = round2(Math.min(levelH - 0.5, 1.78))
+        const hoodPos: Vec3 = [item.position[0], hoodY, item.position[2]]
+        const roomLabel = containingRoom?.name ?? item.roomName ?? 'Kitchen'
+        syncEquipment.push({
+          id: hoodId,
+          name: `${roomLabel} Range Hood (250 CFM)`,
+          equipmentKind: 'range-hood',
+          position: hoodPos,
+          rotation: item.rotation,
+          roomName: roomLabel,
+          coolingTons: 0,
+          heatingBtuh: 0,
+          gasBtuh: 0,
+          airflowCfm: 250,
+          seer2: 0,
+          hspf2: 0,
+          refrigerant,
+          hasSecondaryDrainPan: false,
+          hasFloatSwitch: false,
+          hasDisconnectWithinSight: true,
+          electricalDemand: getHvacEquipmentElectricalDemand({ kind: 'range-hood', coolingTons: 0, occupancy }),
+          furnishingSourceId: item.sourceId,
+          catalogSku: item.role.sku,
+        })
+        syncExistingHoods.push([hoodPos[0], hoodPos[2]])
+        routeSyncedExhaust(hoodId, hoodPos, 'range-hood', roomLabel)
+      } else if (item.role.role === 'equipment') {
+        const ek = item.role.equipmentKind
+        const eqId = nextSyncId('hvaceq')
+        const tons = item.role.coolingTons ?? (ek === 'range-hood' || ek === 'bath-exhaust-fan' ? 0 : 3)
+        const roomLabel =
+          containingRoom?.name ?? item.roomName ?? (HVAC_EQUIPMENT_SPECS[ek]?.isOutdoor ? 'Exterior Pad' : 'Mechanical')
+        syncEquipment.push({
+          id: eqId,
+          name: `${item.role.label}${item.role.sku ? ` [${item.role.sku}]` : ''}`,
+          equipmentKind: ek,
+          position: item.position,
+          rotation: item.rotation,
+          roomName: roomLabel,
+          coolingTons: tons,
+          heatingBtuh: tons > 0 ? Math.round(tons * 12000) : 0,
+          gasBtuh: 0,
+          airflowCfm: ek === 'range-hood' ? 250 : ek === 'bath-exhaust-fan' ? 80 : 0,
+          seer2: tons > 0 ? 15.2 : 0,
+          hspf2: tons > 0 && ek === 'heat-pump-condenser' ? 7.5 : 0,
+          refrigerant,
+          hasSecondaryDrainPan: false,
+          hasFloatSwitch: false,
+          hasDisconnectWithinSight: true,
+          electricalDemand: getHvacEquipmentElectricalDemand({ kind: ek, coolingTons: tons > 0 ? tons : 3, occupancy }),
+          furnishingSourceId: item.sourceId,
+          catalogSku: item.role.sku,
+          roughInOnly: true,
+        })
+
+        if (ek === 'range-hood' || ek === 'bath-exhaust-fan') {
+          if (ek === 'range-hood') syncExistingHoods.push([item.position[0], item.position[2]])
+          routeSyncedExhaust(eqId, item.position, ek, roomLabel)
+        } else if ((ek === 'heat-pump-condenser' || ek === 'ac-condenser') && existingAhus.length > 0) {
+          const ahu = existingAhus[0]!
+          const lineMaxY = maxPlenumYFor(0.03)
+          const linePlenumY = syncUseTrueAttic
+            ? round2(Math.min(levelH + ceilingJoistClearM + 0.06, lineMaxY ?? levelH + ceilingJoistClearM + 0.06))
+            : round2(Math.min(levelH - 0.18, lineMaxY ?? levelH - 0.18))
+          const route = routeHvacDuctRun({
+            from: [ahu.position[0], round2(ahu.position[1] + 0.95), ahu.position[2]],
+            to: [item.position[0], round2(item.position[1] + 0.25), item.position[2]],
+            plenumY: linePlenumY,
+            maxPlenumY: lineMaxY,
+            ductHalfSpanM: 0.03,
+            allowDiagonalBranch: false,
+            obstacles,
+            roofEnvelope: atticRoof,
+            interiorCorridorSpines,
+            cavityContext,
+            plenumLocation,
+          })
+          syncDuctRuns.push({
+            id: nextSyncId('hvacduct'),
+            name: `Refrigerant Lineset (${refrigerant})`,
+            system: 'refrigerant-lineset',
+            shape: 'round',
+            material: 'insulated-copper',
+            width: 2,
+            height: 2,
+            diameter: 2,
+            path: route.path,
+            airflowCfm: 0,
+            velocityFpm: 0,
+            frictionRateInWgPer100Ft: 0,
+            insulationR: 4,
+            sourceNodeId: ahu.id,
+            targetNodeId: eqId,
+            showFramingClearances: true,
+          })
+        }
+      }
+    }
+
+    const syncSummary =
+      syncTerminals.length + syncEquipment.length > 0
+        ? `Synced ${syncTerminals.length} grate/terminal(s) and ${syncEquipment.length} equipment SKU(s), routing ${syncDuctRuns.length} duct/lineset run(s).`
+        : 'All placed furnishing grates and catalog HVAC SKUs on this level are already synced.'
+
+    return {
+      levelId,
+      codeEdition,
+      climateZone,
+      systemType,
+      plenumLocation,
+      load,
+      equipmentSpec,
+      ventilation,
+      equipment: syncEquipment,
+      plenums: [],
+      terminals: syncTerminals,
+      ductRuns: syncDuctRuns,
+      summary: syncSummary,
+    }
+  }
 
   // Evaluate Dual-Wing / >5-Ton residential multi-system zoning (split systems & multi-zone mini-splits)
   const dualPartition = shouldSplitIntoDualWingSystems({
@@ -2761,6 +3179,7 @@ export function planHvacAutoPopulate(
         return best
       }
 
+      const indoorInGarage = mechRoom?.category === 'garage'
       const defaultSingleSide: OutdoorSide =
         Math.abs(indoorPos[0] - zBounds.minX) < Math.abs(zBounds.maxX - indoorPos[0]) ? 'west' : 'east'
       const preferredSide: OutdoorSide = zone.preferredOutdoorSide ?? defaultSingleSide
@@ -2784,6 +3203,9 @@ export function planHvacAutoPopulate(
           const prefBonus = side === preferredSide ? 45 : 0
           const sideWallBonus = 12
           const wingEdgeBonus = Math.abs(wingWall - fullWall) <= 0.35 || useWingWall ? 20 : -30
+          const garageCrossPenalty =
+            !indoorInGarage && segmentCrossesPolygons2D(indoorPos[0], indoorPos[2], x, z, garagePolygons) ? -95 : 0
+          const longLinesetPenalty = dist > 10 ? -55 : 0
           const score =
             (picked.doorClear ? 300 : -450) +
             (picked.sibClear ? 140 : -240) +
@@ -2792,7 +3214,9 @@ export function planHvacAutoPopulate(
             (minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -15 : 0) +
             prefBonus +
             sideWallBonus +
-            wingEdgeBonus -
+            wingEdgeBonus +
+            garageCrossPenalty +
+            longLinesetPenalty -
             dist * 3
           return { side, x, z, wallCoord, score }
         }
@@ -2811,6 +3235,9 @@ export function planHvacAutoPopulate(
         const facadeHasDoor = wallEdgeHasEntryDoor(wallCoord, 'x', zBounds.minX, zBounds.maxX)
         const prefBonus = side === preferredSide ? 45 : 0
         const wingEdgeBonus = Math.abs(wingWall - fullWall) <= 0.35 || useWingWall ? 20 : -30
+        const garageCrossPenalty =
+          !indoorInGarage && segmentCrossesPolygons2D(indoorPos[0], indoorPos[2], x, z, garagePolygons) ? -95 : 0
+        const longLinesetPenalty = dist > 10 ? -55 : 0
         const score =
           (picked.doorClear ? 300 : -450) +
           (picked.sibClear ? 140 : -240) +
@@ -2818,7 +3245,9 @@ export function planHvacAutoPopulate(
           (facadeHasDoor ? -35 : 0) +
           (minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -15 : 0) +
           prefBonus +
-          wingEdgeBonus -
+          wingEdgeBonus +
+          garageCrossPenalty +
+          longLinesetPenalty -
           dist * 3
         return { side, x, z, wallCoord, score }
       })
@@ -2830,11 +3259,56 @@ export function planHvacAutoPopulate(
       outdoorWallCoord = chosenGround.wallCoord
     }
 
+    // Adopt user-placed outdoor condenser SKU (e.g. Carrier CAR-24ACC636) only for ground-condenser systems
+    // and only when positioned adjacent to this wing (never steal a sibling wing's condenser or consume in RTU mode).
+    const acceptsSplitCondenser = zSys === 'split-heat-pump' || zSys === 'split-gas-furnace'
+    const acceptsMiniSplitOutdoor = zSys === 'mini-split-multizone'
+    const placedCondenser =
+      !isUpperStory && (acceptsSplitCondenser || acceptsMiniSplitOutdoor)
+        ? detectedFurnishingItems.find((it) => {
+            if (adoptedFurnishingIds.has(it.sourceId) || it.role.role !== 'equipment') return false
+            const ek = it.role.equipmentKind
+            const kindMatches = acceptsSplitCondenser
+              ? ek === 'heat-pump-condenser' || ek === 'ac-condenser'
+              : ek === 'mini-split-outdoor'
+            if (!kindMatches) return false
+            if (footprintContains && footprintContains(it.position[0], it.position[2])) return false
+            if (zonePlans.length > 1) {
+              const distToWing = Math.hypot(
+                Math.max(zBounds.minX - it.position[0], 0, it.position[0] - zBounds.maxX),
+                Math.max(zBounds.minZ - it.position[2], 0, it.position[2] - zBounds.maxZ),
+              )
+              if (distToWing > 3.5) return false
+            }
+            return true
+          })
+        : undefined
+    if (placedCondenser) {
+      adoptedFurnishingIds.add(placedCondenser.sourceId)
+      outdoorX = placedCondenser.position[0]
+      outdoorZ = placedCondenser.position[2]
+      const dxW = Math.abs(outdoorX - zBounds.minX)
+      const dxE = Math.abs(outdoorX - zBounds.maxX)
+      const dzN = Math.abs(outdoorZ - zBounds.minZ)
+      const dzS = Math.abs(outdoorZ - zBounds.maxZ)
+      const minD = Math.min(dxW, dxE, dzN, dzS)
+      outdoorSide = minD === dxW ? 'west' : minD === dxE ? 'east' : minD === dzN ? 'north' : 'south'
+      outdoorWallCoord =
+        outdoorSide === 'west'
+          ? zBounds.minX
+          : outdoorSide === 'east'
+            ? zBounds.maxX
+            : outdoorSide === 'north'
+              ? zBounds.minZ
+              : zBounds.maxZ
+    }
+
     const outdoorOnWest = outdoorSide === 'west'
     const outdoorOutDx = outdoorSide === 'west' ? -1 : outdoorSide === 'east' ? 1 : 0
     const outdoorOutDz = outdoorSide === 'north' ? -1 : outdoorSide === 'south' ? 1 : 0
-    const outdoorRotation =
-      outdoorSide === 'east'
+    const outdoorRotation = placedCondenser
+      ? placedCondenser.rotation
+      : outdoorSide === 'east'
         ? 0
         : outdoorSide === 'west'
           ? round2(Math.PI)
@@ -3039,7 +3513,9 @@ export function planHvacAutoPopulate(
       outdoorId = nextEqId()
       equipment.push({
         id: outdoorId,
-        name: `${zPrefix}${HVAC_EQUIPMENT_SPECS[outdoorKind].label} (${zLoad.recommendedTons}-Ton, ${zEquipSpec.minSeer2} SEER2)`,
+        name: placedCondenser
+          ? `${zPrefix}${placedCondenser.role.label}${placedCondenser.role.sku ? ` [${placedCondenser.role.sku}]` : ''} (${zLoad.recommendedTons}-Ton)`
+          : `${zPrefix}${HVAC_EQUIPMENT_SPECS[outdoorKind].label} (${zLoad.recommendedTons}-Ton, ${zEquipSpec.minSeer2} SEER2)`,
         equipmentKind: outdoorKind,
         position: outdoorPos,
         rotation: outdoorRotation,
@@ -3059,6 +3535,13 @@ export function planHvacAutoPopulate(
           coolingTons: zLoad.recommendedTons,
           occupancy,
         }),
+        ...(placedCondenser
+          ? {
+              furnishingSourceId: placedCondenser.sourceId,
+              catalogSku: placedCondenser.role.sku,
+              roughInOnly: true,
+            }
+          : {}),
       })
       placedOutdoorPositions.push([outdoorPos[0], outdoorPos[2]])
 
@@ -3148,6 +3631,23 @@ export function planHvacAutoPopulate(
         pushCondTarget(clampedX, round2(zBounds.minZ - 0.15))
         pushCondTarget(clampedX, round2(zBounds.maxZ + 0.15))
       }
+      // Prioritize exiting through the SAME exterior wall as the outdoor condenser pad
+      // (avoids routing condensate drains across attached garages or distant wings).
+      if (!isAtticMountedAhu) {
+        const nearCondX = clampToSpan(outdoorPos[0] - 0.35, zWallMinX, zWallMaxX)
+        const nearCondZ = clampToSpan(outdoorPos[2] - 0.35, zWallMinZ, zWallMaxZ)
+        if (outdoorPos[2] > zBounds.maxZ) {
+          pushCondTarget(nearCondX, round2(zBounds.maxZ + 0.15))
+          pushCondTarget(clampToSpan(indoorPos[0], zWallMinX, zWallMaxX), round2(zBounds.maxZ + 0.15))
+        } else if (outdoorPos[2] < zBounds.minZ) {
+          pushCondTarget(nearCondX, round2(zBounds.minZ - 0.15))
+          pushCondTarget(clampToSpan(indoorPos[0], zWallMinX, zWallMaxX), round2(zBounds.minZ - 0.15))
+        } else if (outdoorPos[0] < zBounds.minX) {
+          pushCondTarget(round2(zBounds.minX - 0.15), nearCondZ)
+        } else if (outdoorPos[0] > zBounds.maxX) {
+          pushCondTarget(round2(zBounds.maxX + 0.15), nearCondZ)
+        }
+      }
       if (isAtticMountedAhu && atticRoof && !atticRoof.ridgeAlongX) {
         addNorthSouthCond()
         addSideWallCond(primaryExtX)
@@ -3158,6 +3658,17 @@ export function planHvacAutoPopulate(
         pushCondTarget(oppExtX, clampToSpan(indoorPos[2] + 0.4, zWallMinZ, zWallMaxZ))
       }
       const condExitTargets: ReadonlyArray<Vec3> = rawCondTargets
+      const scoreCondRoute = (r: ReturnType<typeof routeCondensateDrain>): number => {
+        const hitsGarage =
+          garagePolygons.length > 0 && pathCrossesAnyPolygon2D(r.path, garagePolygons, 0.25, levelH + 0.05)
+        let len = 0
+        for (let i = 1; i < r.path.length; i++) {
+          const a = r.path[i - 1]!
+          const b = r.path[i]!
+          len += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2])
+        }
+        return (hitsGarage ? 10000 : 0) + r.clashes.length * 500 + len
+      }
       let condRoute = routeCondensateDrain({
         from: condFaces[0]!,
         to: condExitTargets[0]!,
@@ -3165,7 +3676,8 @@ export function planHvacAutoPopulate(
         roofEnvelope: atticRoof,
         cavityContext,
       })
-      if (condRoute.clashes.length > 0) {
+      let bestCondCost = scoreCondRoute(condRoute)
+      if (bestCondCost >= 500) {
         outerCond: for (let cfi = 0; cfi < condFaces.length; cfi++) {
           for (let cti = 0; cti < condExitTargets.length; cti++) {
             if (cfi === 0 && cti === 0) continue
@@ -3176,9 +3688,11 @@ export function planHvacAutoPopulate(
               roofEnvelope: atticRoof,
               cavityContext,
             })
-            if (cand.clashes.length < condRoute.clashes.length) {
+            const candCost = scoreCondRoute(cand)
+            if (candCost < bestCondCost) {
               condRoute = cand
-              if (cand.clashes.length === 0) break outerCond
+              bestCondCost = candCost
+              if (bestCondCost < 500) break outerCond
             }
           }
         }
@@ -3390,6 +3904,13 @@ export function planHvacAutoPopulate(
           coolingTons: zLoad.recommendedTons,
           occupancy,
         }),
+        ...(placedCondenser
+          ? {
+              furnishingSourceId: placedCondenser.sourceId,
+              catalogSku: placedCondenser.role.sku,
+              roughInOnly: true,
+            }
+          : {}),
       })
       placedOutdoorPositions.push([outdoorPos[0], outdoorPos[2]])
     }
@@ -3834,9 +4355,21 @@ export function planHvacAutoPopulate(
       const termY =
         supplyTermKind === 'supply-ceiling-diffuser' ? round2(levelH - 0.04) : HVAC_TERMINAL_SPECS[supplyTermKind].defaultMountY
 
-      // Place room supply registers + tap Manual D round branches from nearest trunk spine point in this wing
+      // Place room supply registers (adopting any user-placed furnishing/catalog grates first!)
+      // + tap Manual D round branches from nearest trunk spine point in this wing
       for (const { loadRow, room } of conditionedRooms) {
-        const regCount = loadRow.recommendedRegisters
+        if (room.category === 'garage') continue
+        const placedSupplyGrates: DetectedFurnishingHvacItem[] = detectedFurnishingItems.filter(
+          (it) =>
+            !adoptedFurnishingIds.has(it.sourceId) &&
+            it.role.role === 'terminal' &&
+            (it.role.terminalKind === 'supply-floor-register' ||
+              it.role.terminalKind === 'supply-wall-register' ||
+              it.role.terminalKind === 'supply-ceiling-diffuser') &&
+            !isInsideAnyGarage(it.position[0], it.position[2]) &&
+            pointInPolygon2D(it.position[0], it.position[2], room.polygon),
+        )
+        const regCount = Math.max(loadRow.recommendedRegisters, placedSupplyGrates.length)
         const cfmEach = Math.max(40, Math.round(loadRow.designCfm / regCount))
         const branchSized = sizeDuctForCfm({
           cfm: cfmEach,
@@ -3855,44 +4388,71 @@ export function planHvacAutoPopulate(
             : termY
 
         for (let i = 0; i < regCount; i++) {
-          const offsetX = regCount === 1 ? 0 : (i - (regCount - 1) / 2) * 1.4
-          const regRes = findClearSpotForRiser({
-            baseX: room.centroid[0] + offsetX,
-            baseZ: room.centroid[1],
-            y0: Math.min(termY, branchEndY),
-            y1: Math.max(termY, plenumY),
-            clashSpan: branchHalfSpan,
-            obstacles: zObstacles,
-            bounds: zBounds,
-            minFloorClearanceM: Math.max(0.32, branchHalfSpan + 0.1),
-            insidePolygon: room.polygon,
-          })
-          const [regX, regZ] = regRes.spot
-          const regPos: Vec3 = [regX, termY, regZ]
+          const placed = placedSupplyGrates[i]
+          let regPos: Vec3
+          let regKind: HvacTerminalKind = supplyTermKind
+          let regRot = 0
+          let regName = `${room.name} Supply ${regCount > 1 ? `#${i + 1} ` : ''}(${cfmEach} CFM)`
+          let branchToPos: Vec3
+          if (placed && placed.role.role === 'terminal') {
+            adoptedFurnishingIds.add(placed.sourceId)
+            regPos = placed.position
+            regKind = placed.role.terminalKind
+            regRot = placed.rotation
+            regName = `${placed.role.label}${placed.role.sku ? ` [${placed.role.sku}]` : ''} (${cfmEach} CFM)`
+            const soffitBranchCapY = round2(levelH - branchHalfSpan - flatSoffitMarginM)
+            branchToPos =
+              !zUseTrueAtticPlenum && regPos[1] > soffitBranchCapY
+                ? [regPos[0], soffitBranchCapY, regPos[2]]
+                : regPos
+          } else {
+            const offsetX = regCount === 1 ? 0 : (i - (regCount - 1) / 2) * 1.4
+            const regRes = findClearSpotForRiser({
+              baseX: room.centroid[0] + offsetX,
+              baseZ: room.centroid[1],
+              y0: Math.min(termY, branchEndY),
+              y1: Math.max(termY, plenumY),
+              clashSpan: branchHalfSpan,
+              obstacles: zObstacles,
+              bounds: zBounds,
+              minFloorClearanceM: Math.max(0.32, branchHalfSpan + 0.1),
+              insidePolygon: room.polygon,
+              excludePolygons: garagePolygons,
+            })
+            const [regX, regZ] = regRes.spot
+            regPos = [regX, termY, regZ]
+            branchToPos = [regPos[0], branchEndY, regPos[2]]
+          }
           const termId = nextTermId()
           terminals.push({
             id: termId,
-            name: `${room.name} Supply ${regCount > 1 ? `#${i + 1} ` : ''}(${cfmEach} CFM)`,
-            terminalKind: supplyTermKind,
+            name: regName,
+            terminalKind: regKind,
             position: regPos,
-            rotation: 0,
+            rotation: regRot,
             roomName: room.name,
             designCfm: cfmEach,
             neckSizeIn: branchSized.diameterIn,
             throwFt: Math.min(16, Math.max(6, Math.round(cfmEach / 12))),
+            ...(placed
+              ? {
+                  furnishingSourceId: placed.sourceId,
+                  catalogSku: placed.role.sku,
+                  roughInOnly: true,
+                }
+              : {}),
           })
 
           const tapPt = nearestPointOnSpine(trunkRoute.path, regPos[0], regPos[2], plenumY, footprintContains)
           const branchPlenumY =
             branchMaxY !== undefined ? Math.min(plenumY, branchMaxY) : plenumY
-          const branchToPos: Vec3 = [regPos[0], branchEndY, regPos[2]]
           const branchRoute = routeHvacDuctRun({
             from: tapPt,
             to: branchToPos,
             plenumY: branchPlenumY,
             maxPlenumY: branchMaxY,
             ductHalfSpanM: branchHalfSpan,
-            allowDiagonalBranch: true,
+            allowDiagonalBranch: false,
             obstacles: zObstacles,
             xzBounds: zIndoorBounds,
             roofEnvelope: atticRoof,
@@ -3901,12 +4461,14 @@ export function planHvacAutoPopulate(
             cavityContext,
             plenumLocation,
           })
+          const branchPenetratesGarage =
+            garagePolygons.length > 0 && pathCrossesAnyPolygon2D(branchRoute.path, garagePolygons, 0.25, levelH + 0.05)
           ductRuns.push({
             id: nextDuctId(),
             name: `${branchSized.diameterIn}" Supply Branch (${room.name}, ${cfmEach} CFM)`,
             system: 'supply-branch',
             shape: 'round',
-            material: ductR >= 8 ? 'flex-r8' : 'flex-r6',
+            material: branchPenetratesGarage ? 'galvanized-sheet' : ductR >= 8 ? 'flex-r8' : 'flex-r6',
             width: branchSized.diameterIn,
             height: branchSized.diameterIn,
             diameter: branchSized.diameterIn,
@@ -3943,22 +4505,38 @@ export function planHvacAutoPopulate(
 
       // Central Return Grille + Return Trunk back to Return Plenum (IMC 601 / IMC 601.5 / IRC M1602.2)
       const eligibleReturnRooms = zRooms
-        .filter((r) =>
-          evaluatePlacementCandidate(
-            [IMC_PROHIBITED_RETURN_ZONES_RULE],
-            {
-              kind: 'return-grille',
-              pos: [r.centroid[0], Math.min(levelH - 0.04, 2.2), r.centroid[1]],
-              roomCategory: r.category,
-              ceilingHeightM: levelH,
-            },
-            'placement',
-          ).legal,
+        .filter(
+          (r) =>
+            isOpenConceptLivingKitchenRoom(r.name, r.category) ||
+            evaluatePlacementCandidate(
+              [IMC_PROHIBITED_RETURN_ZONES_RULE],
+              {
+                kind: 'return-grille',
+                pos: [r.centroid[0], Math.min(levelH - 0.04, 2.2), r.centroid[1]],
+                roomCategory: r.category,
+                ceilingHeightM: levelH,
+              },
+              'placement',
+            ).legal,
         )
         .sort((a, b) => {
-          const rank = (r: (typeof zRooms)[number]) => (r.category === 'hallway' ? 3 : r.category === 'living' ? 2 : 1)
+          const rank = (r: (typeof zRooms)[number]) =>
+            r.category === 'hallway'
+              ? 3
+              : r.category === 'living'
+                ? 2
+                : isOpenConceptLivingKitchenRoom(r.name, r.category)
+                  ? 0.5
+                  : 1
           return rank(b) - rank(a)
         })
+      const placedReturnGrille = detectedFurnishingItems.find(
+        (it) =>
+          !adoptedFurnishingIds.has(it.sourceId) &&
+          it.role.role === 'terminal' &&
+          it.role.terminalKind === 'return-grille' &&
+          eligibleReturnRooms.some((er) => pointInPolygon2D(it.position[0], it.position[2], er.polygon)),
+      )
       const isSynthesizedCorridor = eligibleReturnRooms.length === 0
       const returnCandidates: Array<{
         name: string
@@ -4016,11 +4594,70 @@ export function planHvacAutoPopulate(
       let chosenInProhibited = true
       let hasValidReturnSpot = !isSynthesizedCorridor
 
-      for (const candRoom of returnCandidates) {
+      if (placedReturnGrille && placedReturnGrille.role.role === 'terminal') {
+        adoptedFurnishingIds.add(placedReturnGrille.sourceId)
+        const prRoom =
+          eligibleReturnRooms.find((er) =>
+            pointInPolygon2D(placedReturnGrille.position[0], placedReturnGrille.position[2], er.polygon),
+          ) ?? chosenRetRoom
+        chosenRetRoom = prRoom
+        chosenRetPos = placedReturnGrille.position
+        const retDuctStartY = !zUseTrueAtticPlenum
+          ? round2(Math.min(chosenRetPos[1], levelH - retHalfV - flatSoffitMarginM))
+          : chosenRetPos[1]
+        const effRetMaxY = !zUseTrueAtticPlenum
+          ? round2(Math.min(retMaxY ?? Number.POSITIVE_INFINITY, levelH - retHalfV - flatSoffitMarginM))
+          : retMaxY
+        chosenRetRoute = routeHvacDuctRun({
+          from: [chosenRetPos[0], retDuctStartY, chosenRetPos[2]],
+          to: returnPlenumPos,
+          plenumY: effRetMaxY !== undefined ? Math.min(retPlenumY, effRetMaxY) : retPlenumY,
+          maxPlenumY: effRetMaxY,
+          ductHalfSpanM: retClashSpan,
+          allowDiagonalBranch: false,
+          obstacles: zObstacles,
+          xzBounds: zIndoorBounds,
+          roofEnvelope: atticRoof,
+          footprintContains,
+          interiorCorridorSpines: zSpines,
+          cavityContext,
+          plenumLocation,
+        })
+        chosenInProhibited = false
+        hasValidReturnSpot = true
+      }
+
+      const cookingAppliancesXZ: Array<readonly [number, number]> = detectedFurnishingItems
+        .filter((it) => it.role.role === 'kitchen-range' || (it.role.role === 'equipment' && it.role.equipmentKind === 'range-hood'))
+        .map((it) => [it.position[0], it.position[2]] as const)
+      const retIndoorInGarage = mechRoom?.category === 'garage'
+      for (const candRoom of placedReturnGrille ? [] : returnCandidates) {
         let retBaseX = candRoom.centroid[0]
         let retBaseZ = pointInPolygon2D(retBaseX, candRoom.centroid[1] + 0.35, candRoom.polygon)
           ? candRoom.centroid[1] + 0.35
           : candRoom.centroid[1]
+        // IMC 601.5 Exception 5: keep open-concept living/kitchen return >= 10 ft (3.05m) from cooking appliances when room permits
+        if (cookingAppliancesXZ.length > 0 && isOpenConceptLivingKitchenRoom(candRoom.name, 'kitchen')) {
+          const nearCook = cookingAppliancesXZ.find(([kx, kz]) => Math.hypot(retBaseX - kx, retBaseZ - kz) < 3.05)
+          if (nearCook) {
+            let bestPt: [number, number] | null = null
+            let bestDist = 0
+            for (const [vx, vz] of candRoom.polygon) {
+              const tx = round2(candRoom.centroid[0] + (vx - candRoom.centroid[0]) * 0.65)
+              const tz = round2(candRoom.centroid[1] + (vz - candRoom.centroid[1]) * 0.65)
+              if (!pointInPolygon2D(tx, tz, candRoom.polygon)) continue
+              const minD = Math.min(...cookingAppliancesXZ.map(([kx, kz]) => Math.hypot(tx - kx, tz - kz)))
+              if (minD > bestDist) {
+                bestDist = minD
+                bestPt = [tx, tz]
+              }
+            }
+            if (bestPt && bestDist > Math.hypot(retBaseX - nearCook[0], retBaseZ - nearCook[1])) {
+              retBaseX = bestPt[0]
+              retBaseZ = bestPt[1]
+            }
+          }
+        }
         let spotRes = findClearSpotForRiser({
           baseX: retBaseX,
           baseZ: retBaseZ,
@@ -4104,10 +4741,15 @@ export function planHvacAutoPopulate(
           cavityContext,
           plenumLocation,
         })
+        const candCrossesGarage = !retIndoorInGarage && pathCrossesPolygons2D(candRoute.path, garagePolygons)
+        const prevCrossesGarage =
+          chosenRetRoute ? !retIndoorInGarage && pathCrossesPolygons2D(chosenRetRoute.path, garagePolygons) : true
         const better =
           !chosenRetRoute ||
           (chosenInProhibited && !inProhibited) ||
-          (chosenInProhibited === inProhibited && candRoute.clashes.length < chosenRetRoute.clashes.length)
+          (chosenInProhibited === inProhibited &&
+            ((prevCrossesGarage && !candCrossesGarage) ||
+              (prevCrossesGarage === candCrossesGarage && candRoute.clashes.length < chosenRetRoute.clashes.length)))
         if (better) {
           chosenRetRoom = candRoom
           chosenRetPos = candPos
@@ -4115,21 +4757,30 @@ export function planHvacAutoPopulate(
           chosenInProhibited = inProhibited
           hasValidReturnSpot = true
         }
-        if (!inProhibited && candRoute.clashes.length === 0) break
+        if (!inProhibited && !candCrossesGarage && candRoute.clashes.length === 0) break
       }
 
       if (hasValidReturnSpot) {
         const retGrilleId = nextTermId()
         terminals.push({
           id: retGrilleId,
-          name: `${zPrefix}Central Return Air Grille (${zLoad.designTotalCfm} CFM)`,
+          name: placedReturnGrille
+            ? `${zPrefix}${placedReturnGrille.role.label}${placedReturnGrille.role.sku ? ` [${placedReturnGrille.role.sku}]` : ''} (${zLoad.designTotalCfm} CFM)`
+            : `${zPrefix}Central Return Air Grille (${zLoad.designTotalCfm} CFM)`,
           terminalKind: 'return-grille',
           position: chosenRetPos,
-          rotation: 0,
+          rotation: placedReturnGrille ? placedReturnGrille.rotation : 0,
           roomName: chosenRetRoom.name,
           designCfm: zLoad.designTotalCfm,
           neckSizeIn: returnTrunkSize.diameterIn,
           throwFt: 0,
+          ...(placedReturnGrille
+            ? {
+                furnishingSourceId: placedReturnGrille.sourceId,
+                catalogSku: placedReturnGrille.role.sku,
+                roughInOnly: true,
+              }
+            : {}),
         })
         const retPath: Vec3[] = [...(chosenRetRoute?.path ?? [chosenRetPos, returnPlenumPos])]
         if (zSys !== 'rooftop-package') {
@@ -4166,33 +4817,62 @@ export function planHvacAutoPopulate(
       }
     }
 
-    // 3. Smart Thermostat in Hallway / Living / Primary Bedroom of this zone (snapped flush onto partition wall)
-    const statRoom =
-      zRooms.find((r) => r.category === 'hallway') ??
-      zRooms.find((r) => r.category === 'living') ??
-      zRooms.find((r) => r.category === 'bedroom') ??
-      zRooms.find((r) => r.category === 'office') ??
-      zRooms[0] ??
-      rooms[0]!
-    const strictBuildingContains = hasFootprintGeometry
-      ? (x: number, z: number) => isPointInsideBuildingFootprint(x, z, walls, rawRooms, 0.05)
-      : undefined
-    const statSnap = snapPointToRoomWall(statRoom, walls, 1.52, 0.05, strictBuildingContains)
-    terminals.push({
-      id: nextTermId(),
-      name: `${zPrefix}Smart Thermostat (${zEquipSpec.thermostatCable})`,
-      terminalKind: 'smart-thermostat',
-      position: [
-        clampToSpan(statSnap.position[0], zIndoorBounds.minX, zIndoorBounds.maxX),
-        statSnap.position[1],
-        clampToSpan(statSnap.position[2], zIndoorBounds.minZ, zIndoorBounds.maxZ),
-      ],
-      rotation: statSnap.rotation,
-      roomName: statRoom.name,
-      designCfm: 0,
-      neckSizeIn: 0,
-      throwFt: 0,
-    })
+    // 3. Smart Thermostat in Hallway / Living / Primary Bedroom of this zone (adopting placed thermostat if present)
+    const placedThermostat = detectedFurnishingItems.find(
+      (it) =>
+        !adoptedFurnishingIds.has(it.sourceId) &&
+        it.role.role === 'terminal' &&
+        it.role.terminalKind === 'smart-thermostat' &&
+        !isInsideAnyGarage(it.position[0], it.position[2]) &&
+        zRooms.some((zr) => pointInPolygon2D(it.position[0], it.position[2], zr.polygon)),
+    )
+    if (placedThermostat) {
+      adoptedFurnishingIds.add(placedThermostat.sourceId)
+      const statContaining = zRooms.find((zr) =>
+        pointInPolygon2D(placedThermostat.position[0], placedThermostat.position[2], zr.polygon),
+      )
+      terminals.push({
+        id: nextTermId(),
+        name: `${zPrefix}${placedThermostat.role.label}${placedThermostat.role.sku ? ` [${placedThermostat.role.sku}]` : ''} (${zEquipSpec.thermostatCable})`,
+        terminalKind: 'smart-thermostat',
+        position: placedThermostat.position,
+        rotation: placedThermostat.rotation,
+        roomName: statContaining?.name ?? placedThermostat.roomName ?? 'Living Room',
+        designCfm: 0,
+        neckSizeIn: 0,
+        throwFt: 0,
+        furnishingSourceId: placedThermostat.sourceId,
+        catalogSku: placedThermostat.role.sku,
+        roughInOnly: true,
+      })
+    } else {
+      const statRoom =
+        zRooms.find((r) => r.category === 'hallway') ??
+        zRooms.find((r) => r.category === 'living') ??
+        zRooms.find((r) => r.category === 'bedroom') ??
+        zRooms.find((r) => r.category === 'office') ??
+        zRooms[0] ??
+        rooms[0]!
+      const strictBuildingContains = hasFootprintGeometry
+        ? (x: number, z: number) => isPointInsideBuildingFootprint(x, z, walls, rawRooms, 0.05)
+        : undefined
+      const statSnap = snapPointToRoomWall(statRoom, walls, 1.52, 0.05, strictBuildingContains)
+      terminals.push({
+        id: nextTermId(),
+        name: `${zPrefix}Smart Thermostat (${zEquipSpec.thermostatCable})`,
+        terminalKind: 'smart-thermostat',
+        position: [
+          clampToSpan(statSnap.position[0], zIndoorBounds.minX, zIndoorBounds.maxX),
+          statSnap.position[1],
+          clampToSpan(statSnap.position[2], zIndoorBounds.minZ, zIndoorBounds.maxZ),
+        ],
+        rotation: statSnap.rotation,
+        roomName: statRoom.name,
+        designCfm: 0,
+        neckSizeIn: 0,
+        throwFt: 0,
+      })
+    }
 
     if (!primaryErvContext || (zSys !== 'mini-split-multizone' && zonePlans[0]!.zoneSystemType === 'mini-split-multizone')) {
       primaryErvContext = {
@@ -4700,7 +5380,7 @@ export function planHvacAutoPopulate(
           sourceNodeId: fanId,
           showFramingClearances: true,
         })
-      } else if (room.category === 'kitchen') {
+      } else if (roomHasKitchenZone(room)) {
         const hoodId = nextEqId()
         const hoodCfm = Math.max(250, ventilation.kitchenExhaustCfm)
         const hoodMaterial = IMC_RULE_THRESHOLDS.rangeHoodRequiredMaterial
@@ -4734,25 +5414,82 @@ export function planHvacAutoPopulate(
               ? hoodSoffitCapY
               : Math.min(rawHoodPlenumY, hoodUpperCapY)
             : rawHoodPlenumY
-        const hoodRes = findClearSpotForRiser({
-          baseX: room.centroid[0],
-          baseZ: room.centroid[1],
-          y0: round2(hoodY + 0.25),
-          y1: hoodPlenumY,
-          clashSpan: hoodHalfSpan,
-          obstacles,
-          bounds,
-          minFloorClearanceM: 0.35,
-          insidePolygon: room.polygon,
-        })
-        const [hoodX, hoodZ] = hoodRes.spot
-        const hoodPos: Vec3 = [hoodX, hoodY, hoodZ]
+
+        // Snap over placed kitchen range SKU (GE/LG/Samsung/stove) or adopt placed range-hood item
+        const placedHood = detectedFurnishingItems.find(
+          (it) =>
+            !adoptedFurnishingIds.has(it.sourceId) &&
+            it.role.role === 'equipment' &&
+            it.role.equipmentKind === 'range-hood' &&
+            pointInPolygon2D(it.position[0], it.position[2], room.polygon),
+        )
+        const placedRange = !placedHood
+          ? detectedFurnishingItems.find(
+              (it) =>
+                !adoptedFurnishingIds.has(it.sourceId) &&
+                it.role.role === 'kitchen-range' &&
+                pointInPolygon2D(it.position[0], it.position[2], room.polygon),
+            )
+          : undefined
+        if (placedHood) adoptedFurnishingIds.add(placedHood.sourceId)
+        if (placedRange) adoptedFurnishingIds.add(placedRange.sourceId)
+
+        let hoodX: number
+        let hoodZ: number
+        let hoodRot = 0
+        if (placedHood) {
+          hoodX = placedHood.position[0]
+          hoodZ = placedHood.position[2]
+          hoodRot = placedHood.rotation
+        } else if (placedRange) {
+          hoodX = placedRange.position[0]
+          hoodZ = placedRange.position[2]
+          hoodRot = placedRange.rotation
+        } else {
+          let seedHoodX = room.centroid[0]
+          let seedHoodZ = room.centroid[1]
+          const roomReturns = terminals.filter(
+            (t) => t.terminalKind === 'return-grille' && pointInPolygon2D(t.position[0], t.position[2], room.polygon),
+          )
+          if (roomReturns.length > 0) {
+            // IMC 601.5 Exception 5: seed range hood on the kitchen end furthest from any open-plan return grille (>= 10 ft / 3.05m)
+            let bestDist = 0
+            for (const [vx, vz] of room.polygon) {
+              const cx = round2(room.centroid[0] + (vx - room.centroid[0]) * 0.72)
+              const cz = round2(room.centroid[1] + (vz - room.centroid[1]) * 0.72)
+              if (!pointInPolygon2D(cx, cz, room.polygon)) continue
+              const minD = Math.min(...roomReturns.map((rt) => Math.hypot(cx - rt.position[0], cz - rt.position[2])))
+              if (minD > bestDist) {
+                bestDist = minD
+                seedHoodX = cx
+                seedHoodZ = cz
+              }
+            }
+          }
+          const hoodRes = findClearSpotForRiser({
+            baseX: seedHoodX,
+            baseZ: seedHoodZ,
+            y0: round2(hoodY + 0.25),
+            y1: hoodPlenumY,
+            clashSpan: hoodHalfSpan,
+            obstacles,
+            bounds,
+            minFloorClearanceM: 0.35,
+            insidePolygon: room.polygon,
+          })
+          ;[hoodX, hoodZ] = hoodRes.spot
+        }
+        const hoodPos: Vec3 = [hoodX, placedHood ? placedHood.position[1] : hoodY, hoodZ]
         equipment.push({
           id: hoodId,
-          name: `${room.name} Range Exhaust Hood (${hoodCfm} CFM)`,
+          name: placedHood
+            ? `${placedHood.role.label}${placedHood.role.sku ? ` [${placedHood.role.sku}]` : ''} (${hoodCfm} CFM)`
+            : placedRange
+              ? `${room.name} Range Exhaust Hood over ${placedRange.role.sku ?? placedRange.role.label} (${hoodCfm} CFM)`
+              : `${room.name} Range Exhaust Hood (${hoodCfm} CFM)`,
           equipmentKind: 'range-hood',
           position: hoodPos,
-          rotation: 0,
+          rotation: hoodRot,
           roomName: room.name,
           coolingTons: 0,
           heatingBtuh: 0,
@@ -4765,6 +5502,18 @@ export function planHvacAutoPopulate(
           hasFloatSwitch: false,
           hasDisconnectWithinSight: true,
           electricalDemand: getHvacEquipmentElectricalDemand({ kind: 'range-hood', occupancy }),
+          ...(placedHood
+            ? {
+                furnishingSourceId: placedHood.sourceId,
+                catalogSku: placedHood.role.sku,
+                roughInOnly: true,
+              }
+            : placedRange
+              ? {
+                  furnishingSourceId: placedRange.sourceId,
+                  catalogSku: placedRange.role.sku,
+                }
+              : {}),
         })
         const hoodFrom: Vec3 = [hoodPos[0], round2(hoodPos[1] + 0.25), hoodPos[2]]
         const hoodTargets = buildHeaderSafeExteriorExhaustTargets({
@@ -4823,8 +5572,8 @@ export function planHvacAutoPopulate(
 
   const summaryText =
     zonePlans.length > 1
-      ? `Auto-populated Dual-Zone ${systemType} (${zonePlans.map((z) => `${z.label} ${z.zoneLoad.recommendedTons}-Ton ${z.zoneSystemType}`).join(' + ')}, ${load.designTotalCfm} CFM, Climate Zone ${climateZone}) — ${equipment.length} equipment, ${plenums.length} plenums, ${terminals.length} terminals, ${ductRuns.length} duct/lineset runs.${omittedReturnNote}`
-      : `Auto-populated ${load.recommendedTons}-Ton ${systemType} (${load.designTotalCfm} CFM, Climate Zone ${climateZone}) — ${equipment.length} equipment, ${plenums.length} plenums, ${terminals.length} terminals, ${ductRuns.length} duct/lineset runs.${omittedReturnNote}`
+      ? `Auto-populated Dual-Zone ${systemType} (${zonePlans.map((z) => `${z.label} ${z.zoneLoad.recommendedTons}-Ton ${z.zoneSystemType}`).join(' + ')}, ${load.designTotalCfm} CFM, Climate Zone ${climateZone}): ${equipment.length} equipment, ${plenums.length} plenums, ${terminals.length} terminals, ${ductRuns.length} duct/lineset runs.${omittedReturnNote}`
+      : `Auto-populated ${load.recommendedTons}-Ton ${systemType} (${load.designTotalCfm} CFM, Climate Zone ${climateZone}): ${equipment.length} equipment, ${plenums.length} plenums, ${terminals.length} terminals, ${ductRuns.length} duct/lineset runs.${omittedReturnNote}`
 
   return {
     levelId,

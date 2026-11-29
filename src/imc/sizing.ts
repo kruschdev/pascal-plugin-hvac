@@ -294,6 +294,7 @@ export function sizeDuctForCfm(params: {
   cfm: number
   shape?: DuctShape
   material?: DuctMaterial
+  system?: HvacDuctSystem
   isTrunk?: boolean
   isReturn?: boolean
   occupancy?: OccupancyType
@@ -312,6 +313,7 @@ export function sizeDuctForCfm(params: {
     cfm,
     shape = 'round',
     material = 'galvanized-sheet',
+    system,
     isTrunk = false,
     isReturn = false,
     occupancy = 'residential',
@@ -328,6 +330,7 @@ export function sizeDuctForCfm(params: {
         shape: 'round',
         diameterIn: d,
         material,
+        system,
         isTrunk,
         isReturn,
         occupancy,
@@ -345,7 +348,7 @@ export function sizeDuctForCfm(params: {
       }
     }
     const maxD = ROUND_DUCT_SIZES_IN[ROUND_DUCT_SIZES_IN.length - 1]!
-    const hyd = calculateDuctHydraulics({ cfm: safeCfm, shape: 'round', diameterIn: maxD, material, isTrunk, isReturn, occupancy })
+    const hyd = calculateDuctHydraulics({ cfm: safeCfm, shape: 'round', diameterIn: maxD, material, system, isTrunk, isReturn, occupancy })
     return {
       shape: 'round',
       diameterIn: maxD,
@@ -372,6 +375,7 @@ export function sizeDuctForCfm(params: {
         widthIn: width,
         heightIn: height,
         material,
+        system,
         isTrunk,
         isReturn,
         occupancy,
@@ -398,6 +402,7 @@ export function sizeDuctForCfm(params: {
     widthIn: fallbackW,
     heightIn: fallbackH,
     material,
+    system,
     isTrunk,
     isReturn,
     occupancy,

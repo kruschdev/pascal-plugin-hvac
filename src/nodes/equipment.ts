@@ -74,6 +74,9 @@ export const HvacEquipmentNode = BaseNode.extend({
   orientation: z.enum(['vertical', 'horizontal']).optional(),
   heightM: z.number().positive().optional(),
   electricalDemand: ElectricalDemandSchema.nullable().optional(),
+  furnishingSourceId: z.string().optional(),
+  catalogSku: z.string().optional(),
+  roughInOnly: z.boolean().optional(),
 })
 
 export type HvacEquipmentNode = z.infer<typeof HvacEquipmentNode>
@@ -91,6 +94,14 @@ export function getHvacEquipmentPorts(node: HvacEquipmentNode): NodePort[] {
   const spec = HVAC_EQUIPMENT_SPECS[kind]
   const [wM, hM, dM] = spec?.dimensionsM ?? [0.6, 1.35, 0.6]
 
+  if (kind === 'rooftop-package-unit') {
+    const [sx, sz] = rot2d(x, zPos, 0.32, 0, rot)
+    const [rx, rz] = rot2d(x, zPos, -0.38, 0, rot)
+    return [
+      { id: 'supply-out', position: [sx, y, sz], direction: [0, -1, 0], diameter: 18, system: 'hvac' },
+      { id: 'return-in', position: [rx, y, rz], direction: [0, -1, 0], diameter: 18, system: 'hvac' },
+    ]
+  }
   if (spec?.isOutdoor) {
     const [lx, lz] = rot2d(x, zPos, -wM / 2, 0, rot)
     return [
@@ -160,6 +171,7 @@ export function buildHvacEquipmentGeometry(node: HvacEquipmentNode, _ctx: Geomet
       coolingTons: node.coolingTons,
       hasSecondaryDrainPan: node.hasSecondaryDrainPan,
       orientation: node.orientation,
+      roughInOnly: Boolean(node.roughInOnly),
     }),
   )
   return group
@@ -228,7 +240,8 @@ export const hvacEquipmentRenderDefinition: NodeDefinition<typeof HvacEquipmentN
     snappable: {},
   },
   geometry: buildHvacEquipmentGeometry,
-  geometryKey: (n) => JSON.stringify([n.equipmentKind, n.coolingTons, n.hasSecondaryDrainPan, n.orientation ?? 'vertical']),
+  geometryKey: (n) =>
+    JSON.stringify([n.equipmentKind, n.coolingTons, n.hasSecondaryDrainPan, n.orientation ?? 'vertical', Boolean(n.roughInOnly)]),
   ports: getHvacEquipmentPorts,
   floorplan: buildHvacEquipmentFloorplan,
   presentation: {

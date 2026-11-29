@@ -35,6 +35,7 @@ type HvacUiState = {
   activeTab: HvacScheduleTab
   cutawayViewMode: HvacCutawayViewMode
   selectedEquipmentId: string | null
+  ductXray: boolean
   hiddenSystems: Readonly<Record<HvacDuctSystem, boolean>>
   setCodeEdition: (v: CodeEdition) => void
   setOccupancy: (v: OccupancyType) => void
@@ -46,6 +47,7 @@ type HvacUiState = {
   setActiveTab: (v: HvacScheduleTab) => void
   setCutawayViewMode: (v: HvacCutawayViewMode) => void
   setSelectedEquipmentId: (id: string | null) => void
+  setDuctXrayPref: (enabled: boolean) => void
   toggleSystemVisibility: (sys: HvacDuctSystem) => void
 }
 
@@ -60,6 +62,7 @@ export const useHvacUi = create<HvacUiState>((set) => ({
   activeTab: 'manual-j',
   cutawayViewMode: 'joist-bay-cutaway',
   selectedEquipmentId: null,
+  ductXray: false,
   hiddenSystems: {
     'supply-trunk': false,
     'supply-branch': false,
@@ -80,6 +83,7 @@ export const useHvacUi = create<HvacUiState>((set) => ({
   setActiveTab: (activeTab) => set({ activeTab }),
   setCutawayViewMode: (cutawayViewMode) => set({ cutawayViewMode }),
   setSelectedEquipmentId: (selectedEquipmentId) => set({ selectedEquipmentId }),
+  setDuctXrayPref: (ductXray) => set({ ductXray }),
   toggleSystemVisibility: (sys) =>
     set((s) => ({
       hiddenSystems: { ...s.hiddenSystems, [sys]: !s.hiddenSystems[sys] },

@@ -11,6 +11,7 @@ import { useMemo, useState } from 'react'
 import { hvacAgentOperations } from '../agent-operations'
 import { auditSceneHvac } from '../imc/audit'
 import { type SceneNodeLike, belongsToLevel } from '../imc/framing-interop'
+import { countDetectedFurnishingHvacItems } from '../imc/furnishings-interop'
 import { buildHvacSchedule } from '../imc/schedule'
 import {
   CLIMATE_ZONES,
@@ -27,9 +28,45 @@ import {
   type HvacTerminalKind,
   type OccupancyType,
 } from '../imc/tables'
+import { HVAC_SCHEDULE_VIEW_ID } from '../render'
 import { useHvacUi } from './store'
 
-export const HVAC_SCHEDULE_VIEW_ID = 'krusch:hvac:schedule'
+export { HVAC_SCHEDULE_VIEW_ID }
+
+function findOpenPlacementSlot(
+  record: Readonly<Record<string, SceneNodeLike>>,
+  levelId: string,
+  baseX: number,
+  baseZ: number,
+  stepX: number,
+  stepZ: number,
+): [number, number] {
+  const occupied: Array<[number, number]> = []
+  for (const n of Object.values(record)) {
+    if (
+      (n.type === 'hvac:equipment' || n.type === 'hvac:plenum' || n.type === 'hvac:terminal') &&
+      belongsToLevel(record, n, levelId) &&
+      Array.isArray(n.position) &&
+      n.position.length >= 3 &&
+      Number.isFinite(Number(n.position[0])) &&
+      Number.isFinite(Number(n.position[2]))
+    ) {
+      occupied.push([Number(n.position[0]), Number(n.position[2])])
+    }
+  }
+  for (let slot = 0; slot < 200; slot++) {
+    const ox = Math.round((baseX + (slot % 5) * stepX) * 100) / 100
+    const oz = Math.round((baseZ + Math.floor(slot / 5) * stepZ) * 100) / 100
+    if (!occupied.some(([x, z]) => Math.hypot(x - ox, z - oz) < 0.45)) {
+      return [ox, oz]
+    }
+  }
+  const fallbackSlot = occupied.length
+  return [
+    Math.round((baseX + (fallbackSlot % 5) * stepX) * 100) / 100,
+    Math.round((baseZ + Math.floor(fallbackSlot / 5) * stepZ) * 100) / 100,
+  ]
+}
 
 function activeLevelOf(nodes: Readonly<Record<string, AnyNode>>, selectedLevelId: string | null): string | null {
   if (selectedLevelId && nodes[selectedLevelId]) return selectedLevelId
@@ -81,6 +118,10 @@ export default function HvacHostPanel() {
   const deleteNodes = useScene((s) => s.deleteNodes)
   const updateNodes = useScene((s) => s.updateNodes)
   const selectedLevelId = useViewer((s) => s.selection.levelId)
+  const wallMode = useViewer((s) => s.wallMode)
+  const setWallMode = useViewer((s) => s.setWallMode)
+  const xrayFamily = useViewer((s) => s.xrayFamily)
+  const setXrayFamily = useViewer((s) => s.setXrayFamily)
 
   const {
     codeEdition,
@@ -105,6 +146,7 @@ export default function HvacHostPanel() {
   const [selectedEq, setSelectedEq] = useState<HvacEquipmentKind>('air-handler')
   const [selectedPlenum, setSelectedPlenum] = useState<HvacPlenumKind>('supply-plenum')
   const [selectedTerm, setSelectedTerm] = useState<HvacTerminalKind>('supply-ceiling-diffuser')
+  const [autoConnectOnPlace, setAutoConnectOnPlace] = useState(true)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
 
   const record = nodes as unknown as Readonly<Record<string, SceneNodeLike>>
@@ -118,10 +160,89 @@ export default function HvacHostPanel() {
     () => buildHvacSchedule(record, { codeEdition, climateZone, occupancy, systemType }),
     [record, codeEdition, climateZone, occupancy, systemType],
   )
+  const furnishingStats = useMemo(() => countDetectedFurnishingHvacItems(record, levelId), [record, levelId])
+  const hasExistingHvac = useMemo(
+    () => Object.values(record).some((n) => n.type.startsWith('hvac:') && belongsToLevel(record, n, levelId)),
+    [record, levelId],
+  )
+
+  const derivedHiddenSystems = useMemo(() => {
+    const counts: Record<HvacDuctSystem, { total: number; hidden: number }> = {
+      'supply-trunk': { total: 0, hidden: 0 },
+      'supply-branch': { total: 0, hidden: 0 },
+      'return-trunk': { total: 0, hidden: 0 },
+      'return-branch': { total: 0, hidden: 0 },
+      'fresh-air-erv': { total: 0, hidden: 0 },
+      'exhaust-duct': { total: 0, hidden: 0 },
+      'refrigerant-lineset': { total: 0, hidden: 0 },
+      'condensate-drain': { total: 0, hidden: 0 },
+    }
+    for (const raw of Object.values(record)) {
+      if (raw.type !== 'hvac:duct-run' || !belongsToLevel(record, raw, levelId)) continue
+      const sys = raw.system as HvacDuctSystem
+      if (counts[sys]) {
+        counts[sys].total += 1
+        if (raw.visible === false) counts[sys].hidden += 1
+      }
+    }
+    const result = { ...hiddenSystems }
+    for (const sys of Object.keys(counts) as HvacDuctSystem[]) {
+      if (counts[sys].total > 0) {
+        result[sys] = counts[sys].hidden === counts[sys].total
+      }
+    }
+    return result
+  }, [record, levelId, hiddenSystems])
+
+  const ductXrayPref = useHvacUi((s) => s.ductXray)
+  const setDuctXrayPref = useHvacUi((s) => s.setDuctXrayPref)
+
+  const ductXrayActive = useMemo(() => {
+    let total = 0
+    let enabled = 0
+    for (const raw of Object.values(record)) {
+      if (raw.type !== 'hvac:duct-run' || !belongsToLevel(record, raw, levelId)) continue
+      total += 1
+      if (raw.xrayDuct === true) enabled += 1
+    }
+    return total > 0 ? enabled === total : ductXrayPref
+  }, [record, levelId, ductXrayPref])
+
+  const applyDuctDisplayFlags = <T extends { node: AnyNode }>(items: ReadonlyArray<T>): T[] =>
+    items.map((item) => {
+      const n = item.node as unknown as Record<string, unknown>
+      if (n.type !== 'hvac:duct-run') return item
+      const sys = n.system as HvacDuctSystem | undefined
+      const visible = sys && derivedHiddenSystems[sys] ? false : n.visible
+      return {
+        ...item,
+        node: {
+          ...n,
+          visible,
+          ...(ductXrayActive ? { xrayDuct: true } : {}),
+        } as unknown as AnyNode,
+      }
+    })
+
+  const setDuctXray = (enabled: boolean) => {
+    setDuctXrayPref(enabled)
+    const updates: Array<{ id: AnyNode['id']; data: Record<string, unknown> }> = []
+    for (const raw of Object.values(record)) {
+      if (raw.type !== 'hvac:duct-run' || !belongsToLevel(record, raw, levelId)) continue
+      if (Boolean(raw.xrayDuct) !== enabled) {
+        updates.push({ id: raw.id as AnyNode['id'], data: { xrayDuct: enabled } })
+      }
+    }
+    if (updates.length > 0) {
+      runAsSingleSceneHistoryStep(useScene, () => {
+        updateNodes(updates as Parameters<typeof updateNodes>[0])
+      })
+    }
+  }
 
   const unwiredPowerCount = schedule.electricalCoordination.filter((c) => !c.wired).length
 
-  const runAutoPopulate = () => {
+  const runAutoPopulate = (syncOnly = false) => {
     if (!levelId) {
       setStatusMsg('Create a building level first before auto-populating HVAC.')
       return
@@ -138,18 +259,23 @@ export default function HvacHostPanel() {
           plenumLocation,
           includeErv,
           includeExhaustFans,
-          clearExisting: true,
+          clearExisting: !syncOnly,
+          syncOnly,
         },
         { activeLevelId: levelId },
       )
-      runAsSingleSceneHistoryStep(useScene, () => {
-        if (outcome.changes?.delete && outcome.changes.delete.length > 0) {
-          deleteNodes(outcome.changes.delete as never)
-        }
-        if (outcome.changes?.create && outcome.changes.create.length > 0) {
-          createNodes(outcome.changes.create as never)
-        }
-      })
+      const hasDeletes = (outcome.changes?.delete?.length ?? 0) > 0
+      const hasCreates = (outcome.changes?.create?.length ?? 0) > 0
+      if (hasDeletes || hasCreates) {
+        runAsSingleSceneHistoryStep(useScene, () => {
+          if (hasDeletes) {
+            deleteNodes(outcome.changes!.delete as never)
+          }
+          if (hasCreates) {
+            createNodes(applyDuctDisplayFlags(outcome.changes!.create!) as never)
+          }
+        })
+      }
       setStatusMsg(String(outcome.result.summary))
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to auto-populate HVAC on active level.')
@@ -168,13 +294,17 @@ export default function HvacHostPanel() {
   }
 
   const toggleSystem = (sys: HvacDuctSystem) => {
-    const willHide = !hiddenSystems[sys]
-    toggleSystemVisibility(sys)
+    const willHide = !derivedHiddenSystems[sys]
+    if (hiddenSystems[sys] !== willHide) {
+      toggleSystemVisibility(sys)
+    }
     const updates = Object.values(record)
       .filter((n) => n.type === 'hvac:duct-run' && n.system === sys && belongsToLevel(record, n, levelId))
       .map((n) => ({ id: n.id, data: { visible: !willHide } }))
     if (updates.length > 0) {
-      updateNodes(updates as never)
+      runAsSingleSceneHistoryStep(useScene, () => {
+        updateNodes(updates as never)
+      })
     }
   }
 
@@ -185,15 +315,28 @@ export default function HvacHostPanel() {
     }
     try {
       const mountY = HVAC_EQUIPMENT_SPECS[selectedEq]?.defaultMountY ?? 0
+      const [ox, oz] = findOpenPlacementSlot(record, levelId, 1.0, 1.0, 0.9, 0.9)
       const outcome = hvacAgentOperations.hvac_place_equipment(
         nodes,
-        { levelId, equipmentKind: selectedEq, position: [1.0, mountY, 1.0], occupancy },
+        {
+          levelId,
+          equipmentKind: selectedEq,
+          position: [ox, mountY, oz],
+          occupancy,
+          autoConnect: autoConnectOnPlace,
+        },
         { activeLevelId: levelId },
       )
-      const created = outcome.changes?.create?.[0]
-      if (created) {
-        createNode(created.node, created.parentId as never)
-        setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+      if (outcome.changes?.create && outcome.changes.create.length > 0) {
+        runAsSingleSceneHistoryStep(useScene, () => {
+          createNodes(applyDuctDisplayFlags(outcome.changes!.create!) as never)
+        })
+        const connCount = outcome.result.connectedDuctRunCount ?? 0
+        setStatusMsg(
+          connCount > 0
+            ? `Placed ${String(outcome.result.name)} + routed ${connCount} lineset run(s).`
+            : `Placed ${String(outcome.result.name)}.`,
+        )
       }
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to place HVAC equipment.')
@@ -206,9 +349,10 @@ export default function HvacHostPanel() {
       return
     }
     try {
+      const [ox, oz] = findOpenPlacementSlot(record, levelId, 1.0, 1.0, 0.75, 0.75)
       const outcome = hvacAgentOperations.hvac_place_plenum(
         nodes,
-        { levelId, plenumKind: selectedPlenum, position: [1.0, 1.75, 1.0] },
+        { levelId, plenumKind: selectedPlenum, position: [ox, 1.75, oz] },
         { activeLevelId: levelId },
       )
       const created = outcome.changes?.create?.[0]
@@ -245,15 +389,29 @@ export default function HvacHostPanel() {
     }
     try {
       const mountY = HVAC_TERMINAL_SPECS[selectedTerm]?.defaultMountY ?? 2.55
+      const [ox, oz] = findOpenPlacementSlot(record, levelId, 1.5, 1.5, 0.65, 0.65)
       const outcome = hvacAgentOperations.hvac_place_terminal(
         nodes,
-        { levelId, terminalKind: selectedTerm, position: [1.5, mountY, 1.5] },
+        {
+          levelId,
+          terminalKind: selectedTerm,
+          position: [ox, mountY, oz],
+          autoConnect: autoConnectOnPlace,
+          occupancy,
+          plenumLocation,
+        },
         { activeLevelId: levelId },
       )
-      const created = outcome.changes?.create?.[0]
-      if (created) {
-        createNode(created.node, created.parentId as never)
-        setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+      if (outcome.changes?.create && outcome.changes.create.length > 0) {
+        runAsSingleSceneHistoryStep(useScene, () => {
+          createNodes(applyDuctDisplayFlags(outcome.changes!.create!) as never)
+        })
+        const connCount = outcome.result.connectedDuctRunCount ?? 0
+        setStatusMsg(
+          connCount > 0
+            ? `Placed ${String(outcome.result.name)} + routed ${connCount} duct branch(es).`
+            : `Placed ${String(outcome.result.name)}.`,
+        )
       }
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to place HVAC terminal.')
@@ -321,13 +479,24 @@ export default function HvacHostPanel() {
         </div>
 
         <div style={{ display: 'flex', gap: 6 }}>
-          <button type="button" onClick={runAutoPopulate} style={{ ...primaryBtnStyle, flex: 1 }}>
+          <button type="button" onClick={() => runAutoPopulate(false)} style={{ ...primaryBtnStyle, flex: 1 }}>
             Auto-Populate HVAC
           </button>
           <button type="button" onClick={clearHvac} style={ghostBtnStyle}>
             Clear
           </button>
         </div>
+
+        {(hasExistingHvac || furnishingStats.total > 0) && (
+          <button
+            type="button"
+            onClick={() => runAutoPopulate(true)}
+            style={{ ...ghostBtnStyle, width: '100%', borderColor: 'rgba(16,185,129,0.5)' }}
+          >
+            Sync Placed Grates &amp; Route Ducts
+            {furnishingStats.unlinked > 0 ? ` (${furnishingStats.unlinked} new)` : ''}
+          </button>
+        )}
       </div>
 
       <div style={sectionStyle}>
@@ -337,6 +506,14 @@ export default function HvacHostPanel() {
             {schedule.manualJ.recommendedTons} Ton · {schedule.manualJ.designTotalCfm} CFM
           </strong>
         </div>
+        {furnishingStats.total > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+            <span>Placed Grates / Items</span>
+            <span style={{ color: furnishingStats.unlinked > 0 ? '#f59e0b' : '#22c55e', fontWeight: 600 }}>
+              {furnishingStats.linked}/{furnishingStats.total} Linked
+            </span>
+          </div>
+        )}
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, opacity: 0.85 }}>
           <span>Cool / Heat Peak</span>
           <span>
@@ -373,11 +550,90 @@ export default function HvacHostPanel() {
       </div>
 
       <div style={sectionStyle}>
+        <div style={{ fontWeight: 600, fontSize: 11 }}>3D Duct &amp; Mechanical Inspection</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
+          <button
+            type="button"
+            onClick={() => {
+              setXrayFamily(null)
+              setWallMode('up')
+            }}
+            style={{
+              ...ghostBtnStyle,
+              background: xrayFamily === null && wallMode === 'up' ? 'rgba(56,189,248,0.2)' : 'transparent',
+              borderColor: xrayFamily === null && wallMode === 'up' ? 'rgba(56,189,248,0.6)' : undefined,
+              fontWeight: xrayFamily === null && wallMode === 'up' ? 600 : 400,
+            }}
+          >
+            Full Walls
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setXrayFamily(null)
+              setWallMode('cutaway')
+            }}
+            style={{
+              ...ghostBtnStyle,
+              background: xrayFamily === null && wallMode === 'cutaway' ? 'rgba(56,189,248,0.2)' : 'transparent',
+              borderColor: xrayFamily === null && wallMode === 'cutaway' ? 'rgba(56,189,248,0.6)' : undefined,
+              fontWeight: xrayFamily === null && wallMode === 'cutaway' ? 600 : 400,
+            }}
+          >
+            Cutaway
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setXrayFamily(null)
+              setWallMode('down')
+            }}
+            style={{
+              ...ghostBtnStyle,
+              background: xrayFamily === null && wallMode === 'down' ? 'rgba(56,189,248,0.2)' : 'transparent',
+              borderColor: xrayFamily === null && wallMode === 'down' ? 'rgba(56,189,248,0.6)' : undefined,
+              fontWeight: xrayFamily === null && wallMode === 'down' ? 600 : 400,
+            }}
+          >
+            Low Walls
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const nextOn = xrayFamily !== 'other'
+              setXrayFamily(nextOn ? 'other' : null)
+            }}
+            style={{
+              ...ghostBtnStyle,
+              background: xrayFamily === 'other' ? 'rgba(16,185,129,0.22)' : 'transparent',
+              borderColor: xrayFamily === 'other' ? 'rgba(16,185,129,0.65)' : undefined,
+              fontWeight: xrayFamily === 'other' ? 600 : 400,
+            }}
+          >
+            X-Ray HVAC
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={() => setDuctXray(!ductXrayActive)}
+          style={{
+            ...ghostBtnStyle,
+            width: '100%',
+            background: ductXrayActive ? 'rgba(56,189,248,0.2)' : 'transparent',
+            borderColor: ductXrayActive ? 'rgba(56,189,248,0.65)' : undefined,
+            fontWeight: ductXrayActive ? 600 : 400,
+          }}
+        >
+          Concealed Ducts: X-Ray {ductXrayActive ? 'ON' : 'OFF'}
+        </button>
+      </div>
+
+      <div style={sectionStyle}>
         <div style={{ fontWeight: 600, fontSize: 11 }}>Duct &amp; Mechanical Layers</div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
           {(Object.keys(HVAC_SYSTEM_COLORS) as HvacDuctSystem[]).map((sys) => {
             const meta = HVAC_SYSTEM_COLORS[sys]
-            const hidden = hiddenSystems[sys]
+            const hidden = derivedHiddenSystems[sys]
             return (
               <button
                 key={sys}
@@ -455,6 +711,14 @@ export default function HvacHostPanel() {
             + Term
           </button>
         </div>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, opacity: 0.9 }}>
+          <input
+            type="checkbox"
+            checked={autoConnectOnPlace}
+            onChange={(e) => setAutoConnectOnPlace(e.target.checked)}
+          />
+          Auto-connect ducts &amp; lineset on place
+        </label>
         <div style={{ display: 'flex', gap: 6 }}>
           <button
             type="button"

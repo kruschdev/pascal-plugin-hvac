@@ -43,6 +43,9 @@ export const HvacTerminalNode = BaseNode.extend({
   designCfm: z.number().min(0).max(5000).default(115),
   neckSizeIn: z.number().min(0).max(24).default(6),
   throwFt: z.number().min(0).max(40).default(10),
+  furnishingSourceId: z.string().optional(),
+  catalogSku: z.string().optional(),
+  roughInOnly: z.boolean().optional(),
 })
 
 export type HvacTerminalNode = z.infer<typeof HvacTerminalNode>
@@ -54,10 +57,32 @@ function rot2d(cx: number, cz: number, lx: number, lz: number, rot: number): [nu
 }
 
 export function getHvacTerminalPorts(node: HvacTerminalNode): NodePort[] {
-  if (node.terminalKind === 'smart-thermostat' || node.terminalKind === 'zone-sensor') return []
+  if (
+    node.terminalKind === 'smart-thermostat' ||
+    node.terminalKind === 'zone-sensor' ||
+    node.terminalKind === 'transfer-grille'
+  ) {
+    return []
+  }
   const [x, y, zPos] = node.position
   const rot = node.rotation ?? 0
-  const isCeiling = node.terminalKind === 'supply-ceiling-diffuser' || node.terminalKind === 'exhaust-grille'
+  if (node.terminalKind === 'mini-split-wall-head') {
+    const dM = HVAC_TERMINAL_SPECS['mini-split-wall-head'].dimensionsM[2]
+    const [bx, bz] = rot2d(x, zPos, 0, -dM / 2, rot)
+    return [
+      {
+        id: 'lineset',
+        position: [bx, y, bz],
+        direction: [-Math.sin(rot), 0, -Math.cos(rot)],
+        diameter: 2,
+        system: 'refrigerant',
+      },
+    ]
+  }
+  const isCeiling =
+    node.terminalKind === 'supply-ceiling-diffuser' ||
+    node.terminalKind === 'exhaust-grille' ||
+    node.terminalKind === 'return-grille'
   const isFloor = node.terminalKind === 'supply-floor-register'
   return [
     {
@@ -77,6 +102,7 @@ export function buildHvacTerminalGeometry(node: HvacTerminalNode, _ctx: Geometry
     buildHvacTerminalCad({
       terminalKind: node.terminalKind as HvacTerminalKind,
       neckSizeIn: node.neckSizeIn,
+      roughInOnly: Boolean(node.roughInOnly),
     }),
   )
   return group
@@ -88,8 +114,9 @@ export function buildHvacTerminalFloorplan(node: HvacTerminalNode, ctx: Geometry
   const [cx, , cz] = node.position
   const rot = node.rotation ?? 0
   const spec = HVAC_TERMINAL_SPECS[node.terminalKind as HvacTerminalKind]
-  const hw = Math.max(0.08, (spec?.dimensionsM[0] ?? 0.3) / 2)
-  const hd = Math.max(0.08, (spec?.dimensionsM[2] ?? 0.3) / 2)
+  // Match 3D CAD ceiling-flush 0.54m x 0.54m horizontal footprint for return-grille
+  const hw = node.terminalKind === 'return-grille' ? 0.27 : Math.max(0.08, (spec?.dimensionsM[0] ?? 0.3) / 2)
+  const hd = node.terminalKind === 'return-grille' ? 0.27 : Math.max(0.08, (spec?.dimensionsM[2] ?? 0.3) / 2)
   const baseStroke =
     node.terminalKind === 'return-grille' || node.terminalKind === 'transfer-grille'
       ? '#7c3aed'
@@ -143,7 +170,7 @@ export const hvacTerminalRenderDefinition: NodeDefinition<typeof HvacTerminalNod
     snappable: {},
   },
   geometry: buildHvacTerminalGeometry,
-  geometryKey: (n) => JSON.stringify([n.terminalKind, n.neckSizeIn]),
+  geometryKey: (n) => JSON.stringify([n.terminalKind, n.neckSizeIn, Boolean(n.roughInOnly)]),
   ports: getHvacTerminalPorts,
   floorplan: buildHvacTerminalFloorplan,
   presentation: {

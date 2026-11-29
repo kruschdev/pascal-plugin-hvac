@@ -21,7 +21,7 @@ import {
 import { extractWallSegments, polylineLengthM } from '../imc/routing'
 import { calculateDuctHydraulics } from '../imc/sizing'
 import { type DuctMaterial, type DuctShape, type HvacDuctSystem, METERS_TO_FEET, round2 } from '../imc/tables'
-import { HVAC_SCHEDULE_VIEW_ID } from './hvac-panel'
+import { HVAC_SCHEDULE_VIEW_ID } from '../render'
 import { useHvacUi } from './store'
 
 export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
@@ -174,7 +174,8 @@ export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
           {gasBtuh > 0 && <Row label="Fuel Gas Input" value={`${Math.round(gasBtuh / 1000)} kBTU/h (IFGC)`} />}
           {(raw.equipmentKind === 'air-handler' ||
             raw.equipmentKind === 'gas-furnace-96' ||
-            raw.equipmentKind === 'gas-furnace-80') && (
+            raw.equipmentKind === 'gas-furnace-80' ||
+            raw.equipmentKind === 'rooftop-package-unit') && (
             <button
               type="button"
               onClick={() => {
@@ -195,6 +196,18 @@ export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
           <Row label="Neck / Throw" value={`${String(raw.neckSizeIn ?? 0)}" · ${String(raw.throwFt ?? 0)} ft`} />
         </>
       )}
+
+      {(typeof raw.catalogSku === 'string' && raw.catalogSku) ||
+      (typeof raw.furnishingSourceId === 'string' && raw.furnishingSourceId) ? (
+        <Row
+          label="Linked Grate / SKU"
+          value={
+            typeof raw.catalogSku === 'string' && raw.catalogSku
+              ? `${raw.catalogSku}${raw.roughInOnly ? ' (Rough-In)' : ''}`
+              : `Placed Item (${raw.roughInOnly ? 'Rough-In Boot' : 'Linked'})`
+          }
+        />
+      ) : null}
 
       {raw.type === 'hvac:plenum' && (
         <>

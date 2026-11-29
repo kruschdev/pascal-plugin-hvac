@@ -4,7 +4,7 @@
  * Connects Puppeteer to a live running Pascal Editor host (`PASCAL_EDITOR_URL`, e.g.
  * `http://127.0.0.1:3210/project/pascalhvacdemomedia`) with `@kruschdev/pascal-plugin-hvac` loaded,
  * drives real clicks and 3D camera orbits across 5 chapters:
- *   1. One-Click IMC/Manual J HVAC Auto-Populate (Air Handler, Heat Pump Condenser, Plenums, ERV, Exhaust, Ductwork) + Catalog Placement
+ *   1. One-Click IMC/Manual J HVAC Auto-Populate (Air Handler, Heat Pump Condenser, Plenums, ERV, Exhaust, Ductwork) + Placed Grates & 4-Trade MEPS Coordination
  *   2. 3D Priority #3 Duct Routing Orbit (yielding around Plumbing DWV), Layer Filtering & 2D Floorplan View
  *   3. Interactive 3D Air Handler, Supply/Return Plenum & Joist-Bay Cutaway (Open, Orbit, Cover Off, Door Closed)
  *   4. Manual J Room-by-Room Schedule, Loads & Cross-Trade Electrical Power/Gas Handoff, and Framing Clearances
@@ -113,7 +113,7 @@ try {
   page.on('pageerror', (e) => console.error('PAGEERROR:', e.message))
 
   console.log(`Opening real Pascal Editor at ${targetUrl}...`)
-  await page.goto(targetUrl, { waitUntil: 'networkidle2', timeout: 90000 })
+  await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 90000 })
 
   // Wait until the 3D canvas AND the HVAC plugin rail button are mounted & hydrated
   let sceneReady = false
@@ -265,8 +265,18 @@ try {
     document.body.appendChild(cursor)
   })
 
-  // Collapse narrow left icon menu so the 3D Two-Bedroom House gets maximum widescreen space
+  // Collapse narrow left icon menu so the 3D Modern Farmhouse gets maximum widescreen space
+  // and dismiss the camera controls hint pill (which can hydrate asynchronously after the 3D scene loads)
   await page.evaluate(() => {
+    const dismiss = document.querySelector<HTMLButtonElement>('button[aria-label="Dismiss camera controls hint"]')
+    if (dismiss) dismiss.click()
+    for (const b of Array.from(document.querySelectorAll('button'))) {
+      const parentText = b.parentElement?.innerText ?? ''
+      if (parentText.includes('Pan') && parentText.includes('Rotate') && parentText.includes('Zoom')) {
+        b.click()
+        break
+      }
+    }
     const b = Array.from(document.querySelectorAll('button')).find(
       (x) => x.getAttribute('aria-label') === 'Hide menu' || x.innerText.trim() === 'Hide menu',
     )
@@ -274,21 +284,22 @@ try {
   })
   await new Promise((r) => setTimeout(r, 500))
 
-  // Pre-frame the Two-Bedroom House in a clean 3/4 architectural overview
+  // Pre-frame the Furnished Two-Story Modern Farmhouse in a clean 3/4 architectural overview
   const initCanvasCenter = await page.evaluate(() => {
     const c = Array.from(document.querySelectorAll('canvas')).find((x) => x.getBoundingClientRect().width > 300)
     const r = c?.getBoundingClientRect()
     return r ? { cx: Math.round(r.x + r.width / 2), cy: Math.round(r.y + r.height / 2) } : { cx: 920, cy: 420 }
   })
   await page.mouse.move(initCanvasCenter.cx, initCanvasCenter.cy)
-  await page.mouse.wheel({ deltaY: 55 })
-  await new Promise((r) => setTimeout(r, 180))
   await page.mouse.down({ button: 'right' })
-  for (let i = 1; i <= 5; i++) {
-    await page.mouse.move(initCanvasCenter.cx + i * 24, initCanvasCenter.cy + i * 14)
-    await new Promise((r) => setTimeout(r, 50))
+  for (let i = 1; i <= 8; i++) {
+    await page.mouse.move(initCanvasCenter.cx, initCanvasCenter.cy + i * 7)
+    await new Promise((r) => setTimeout(r, 35))
   }
   await page.mouse.up({ button: 'right' })
+  await page.mouse.wheel({ deltaY: -120 })
+  await new Promise((r) => setTimeout(r, 150))
+  await page.mouse.wheel({ deltaY: -120 })
   await new Promise((r) => setTimeout(r, 800))
 
   const ffmpegProc = Bun.spawn(
@@ -471,60 +482,64 @@ try {
     await page.mouse.up({ button })
   }
 
-  // ─── CHAPTER 1: Real Pascal Two-Bedroom House + One-Click HVAC Auto-Populate ──
-  markChapter('Chapter 1: One-Click HVAC Auto-Populate & Catalog Placement')
-  await setBanner('1 / 5 · Shared Mechanical Room + Live Plumbing · Ready for One-Click IMC / Manual J HVAC')
+  // ─── CHAPTER 1: Full 4-Trade MEPS Modern Farmhouse + One-Click HVAC Auto-Populate ──
+  markChapter('Chapter 1: Completing the 4-Trade MEPS Suite (Structural, Plumbing, Electrical + One-Click HVAC)')
+  await setBanner('1 / 5 · Completing the 4-Trade MEPS Suite: Structural Framing, Plumbing, Electrical & One-Click HVAC')
   await captureCleanShot('01-pascal-hvac-before-autopop.png')
   await captureFrames(18, 80, '01_before_autopop', true)
 
-  await setBanner('1 / 5 · One-Click Auto-Populate: Manual J Loads, Mechanical Room AHU/ERV & 3D Ductwork')
+  await setBanner('1 / 5 · One-Click HVAC: 6/6 Placed Grates Linked · 6/6 Electrical Wired · 0 Grates or Ducts in Garage')
   await smoothClickButton('Auto-Populate HVAC', false, 6, 30, '02_after_autopop')
 
-  // Place a Smart Wi-Fi Thermostat from the 42-model catalog quick-placer
-  await setBanner('1 / 5 · 42-Model MIT CAD Catalog -> 1-Click Place Smart Wi-Fi Thermostat (18/8)')
-  await page.evaluate(() => {
-    const selects = Array.from(document.querySelectorAll<HTMLSelectElement>('select'))
-    const termSel = selects.find((s) => Array.from(s.options).some((o) => o.value === 'smart-thermostat'))
-    if (termSel) {
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set
-      setter?.call(termSel, 'smart-thermostat')
-      termSel.dispatchEvent(new Event('change', { bubbles: true }))
-    }
-  })
-  await smoothClickButton('+ Term', true, 5, 16, '02b_place_thermostat')
-
-  // ─── CHAPTER 2: 3D Priority #3 Duct Routing Orbit, Layer Toggles & 2D Blueprint ──
-  markChapter('Chapter 2: 3D Priority #3 Duct Routing, Layer Filters & 2D Floorplan')
-  await setBanner('2 / 5 · 3D Priority #3 Duct Routing: Color-Coded Supply, Return, ERV, Lineset & Condensate')
+  // ─── CHAPTER 2: 4-Trade 3D Orbit, Concealed Ducts X-Ray, Two-Story Dual-Zone Stack & 2D Floorplan ──
+  markChapter('Chapter 2: 4-Trade 3D Routing (Structural + Plumbing + HVAC + Electrical), Two-Story Stack & 2D Floorplan')
+  await setBanner('2 / 5 · Low Walls + Concealed Ducts X-Ray: HVAC Cuts Framing, Yields to Plumbing & Isolates Garage')
+  await smoothClickButton('Low Walls', true, 4, 10)
+  await smoothClickButton('Concealed Ducts: X-Ray OFF', false, 4, 14, '02b_xray_ducts')
   await captureCleanShot('02-pascal-hvac-3d-routing.png', 'demo-3d-duct-routing.png')
 
-  // Zoom in gently and orbit around the 3D ductwork yielding around Priority #2 Plumbing DWV
-  await page.mouse.move(initCanvasCenter.cx, initCanvasCenter.cy)
-  await moveCursor(initCanvasCenter.cx, initCanvasCenter.cy)
-  for (let i = 0; i < 2; i++) {
-    await page.mouse.wheel({ deltaY: -85 })
-    await captureFrames(3, 80)
-  }
-  await dragOrbit(initCanvasCenter.cx - 80, initCanvasCenter.cy + 10, 210, -22, 18, 'right', '03a_duct_orbit_1')
-  await captureFrames(10, 80, undefined, true)
-  await dragOrbit(initCanvasCenter.cx + 110, initCanvasCenter.cy - 10, -170, 20, 15, 'right', '03b_duct_orbit_2')
-  await captureFrames(10, 80, undefined, true)
+  // Smooth orbit around the full 4-trade + furnished farmhouse
+  await dragOrbit(initCanvasCenter.cx - 80, initCanvasCenter.cy + 10, 200, -18, 16, 'right', '03a_duct_orbit_1')
+  await captureFrames(8, 80, undefined, true)
+  await dragOrbit(initCanvasCenter.cx + 100, initCanvasCenter.cy - 10, -180, 18, 14, 'right', '03b_duct_orbit_2')
+  await captureFrames(8, 80, undefined, true)
 
-  // Demonstrate duct layer toggle pills in the HVAC rail (toggle Supply Branch off & back on)
+  // Peek at Floor 2 stacked: show Dual-Zone Two-Story HVAC (Main Floor Joist-Bay AHU + Floor 2 Attic AHU!)
+  await setBanner('2 / 5 · Two-Story Dual-Zone: Downstairs Mech Room AHU + Upstairs Attic AHU (2/2 Grates Linked)')
+  await page.evaluate(() => {
+    const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
+    const btn = Array.from(document.querySelectorAll('button')).find(
+      (b) => norm(b.innerText).startsWith('Floor 2') && b.getBoundingClientRect().y < 320,
+    )
+    if (btn) btn.click()
+  })
+  await captureFrames(24, 90, '03c_floor2_stacked', true)
+  await captureCleanShot('02b-pascal-hvac-floor2-stacked.png')
+  await page.evaluate(() => {
+    const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
+    const btn = Array.from(document.querySelectorAll('button')).find(
+      (b) => norm(b.innerText).startsWith('Main floor') && b.getBoundingClientRect().y < 320,
+    )
+    if (btn) btn.click()
+  })
+  await captureFrames(12, 85, undefined, true)
+
+  // Demonstrate duct layer toggle pills in the HVAC rail
   await setBanner('2 / 5 · Live Mechanical Layer Isolation: Supply, Return, Fresh Air ERV, Exhaust & Lineset')
-  await smoothClickButton('Supply Branch', false, 4, 12, '03c_layer_toggle')
+  await smoothClickButton('Supply Branch', false, 4, 10)
   await smoothClickButton('Supply Branch', false, 4, 10)
 
-  // Capture crisp Low Walls view if available, then brief 2D floorplan peek
-  await setBanner('2 / 5 · Live Color-Matched 2D HVAC Duct & Mechanical Floorplan')
-  await smoothClickButton('2D', true, 4, 20, '03d_2d_floorplan')
+  // Flip to 2D floorplan proving 4-trade coordination & 100% empty 2-Car Garage
+  await setBanner('2 / 5 · Live 2D MEP Floorplan: Full Room Coverage & 0 Grates or Ducts in 2-Car Garage')
+  await smoothClickButton('2D', true, 4, 22, '03d_2d_floorplan')
   await captureCleanShot('03-pascal-hvac-2d-floorplan.png')
   await smoothClickButton('3D', true, 3, 10)
 
   // ─── CHAPTER 3: Interactive 3D Air Handler, Plenum & Joist-Bay Cutaway ──────
   markChapter('Chapter 3: Live 3D Air Handler, Supply/Return Plenum & Joist-Bay Cutaway')
   await setBanner('3 / 5 · Opening 3D Air Handler, Plenum & Joist-Bay Cutaway in Pascal Split Pane')
-  await smoothClickButton('3D Air Handler Cutaway', false, 6, 18)
+  await smoothClickButton('Open Schedule', true, 5, 10)
+  await smoothClickButton('3D Air Handler Cutaway', false, 5, 16)
 
   // Collapse left rail panel so the 3D house + Cutaway split pane get full widescreen room
   const closeRailBtn = await findButtonRect('Close panel', true)
@@ -577,13 +592,14 @@ try {
   await smoothClickButton('Loads & Power/Gas', true, 5, 24, '06b_loads_power')
   await captureCleanShot('07-pascal-hvac-loads-power-gas.png')
 
-  await setBanner('4 / 5 · Structural & Bones Framing Clearances (IRC R502.8 / R602.6 / Soffits)')
-  await smoothClickButton('Framing & Soffits', false, 5, 18, '06c_framing')
+  await setBanner('4 / 5 · Structural Framing Clearances (IRC R502.8 / R602.6): Live Cuts Through Studs & Joist Bays')
+  await smoothClickButton('Framing & Soffits', false, 5, 24, '06c_framing')
+  await captureCleanShot('07b-pascal-hvac-framing-clearances.png')
 
   // ─── CHAPTER 5: Live Priced BOM + IECC Insulation & IMC/IECC Audit ──────────
   markChapter('Chapter 5: Live Priced BOM + IECC Envelope Insulation & IMC/IECC Audit')
   await setBanner('5 / 5 · Priced BOM & IECC Envelope Insulation Takeoff (Live Labor $/hr, Markup % & Tax %)')
-  await smoothClickButton('BOM ($', false, 5, 14)
+  await smoothClickButton('BOM', false, 5, 14)
 
   // Live-edit Labor Rate, Markup %, and Sales Tax % so viewers see real-time recalculation
   await page.evaluate(() => {
