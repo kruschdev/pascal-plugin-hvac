@@ -62,6 +62,7 @@ export type ElectricalPowerDemand = {
 const NEC_STANDARD_BREAKERS = [15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200] as const
 
 function nextStandardBreaker(minAmps: number): number {
+  if (!Number.isFinite(minAmps) || minAmps <= 0) return NEC_STANDARD_BREAKERS[0]
   for (const std of NEC_STANDARD_BREAKERS) {
     if (std >= minAmps) return std
   }
@@ -77,7 +78,15 @@ export function getHvacEquipmentElectricalDemand(params: {
   heatStripKw?: number
   occupancy?: OccupancyType
 }): ElectricalPowerDemand {
-  const { kind, coolingTons = 3, heatStripKw = 10, occupancy = 'residential' } = params
+  const { kind, occupancy = 'residential' } = params
+  const coolingTons =
+    typeof params.coolingTons === 'number' && Number.isFinite(params.coolingTons) && params.coolingTons > 0
+      ? params.coolingTons
+      : 3
+  const heatStripKw =
+    typeof params.heatStripKw === 'number' && Number.isFinite(params.heatStripKw) && params.heatStripKw >= 0
+      ? params.heatStripKw
+      : 10
   const isCommercial3P = occupancy === 'commercial' && coolingTons >= 4
 
   switch (kind) {
@@ -551,7 +560,8 @@ export function computeDuctFramingClearances(params: {
             const px = a[0] + dx * t
             const pz = a[2] + dz * t
             const pu = (px - wall.start[0]) * wall.ux + (pz - wall.start[1]) * wall.uz
-            if (pu >= 0 && pu <= wall.lengthM) {
+            const pn = (px - wall.start[0]) * wall.nx + (pz - wall.start[1]) * wall.nz
+            if (pu >= 0 && pu <= wall.lengthM && Math.abs(pn) <= halfThick) {
               const fitsCavity = Math.min(ductWIn, ductHIn) <= cavityIn + 0.1
               out.push({
                 id: `${ductRunId}_clr_${seq++}`,

@@ -399,9 +399,10 @@ export function auditSceneHvac(
     const system = (run.system as HvacDuctSystem) || 'supply-branch'
     const shape = (run.shape as DuctShape) || 'round'
     const material = (run.material as DuctMaterial) || 'galvanized-sheet'
-    const widthIn = typeof run.width === 'number' ? run.width : 14
-    const heightIn = typeof run.height === 'number' ? run.height : 8
-    const diameterIn = typeof run.diameter === 'number' ? run.diameter : 6
+    const widthIn = typeof run.width === 'number' && Number.isFinite(run.width) && run.width > 0 ? run.width : 14
+    const heightIn = typeof run.height === 'number' && Number.isFinite(run.height) && run.height > 0 ? run.height : 8
+    const diameterIn =
+      typeof run.diameter === 'number' && Number.isFinite(run.diameter) && run.diameter > 0 ? run.diameter : 6
     const path = Array.isArray(run.path) ? (run.path as ReadonlyArray<readonly [number, number, number]>) : []
     const lengthFt = round2(polylineLengthM(path) * METERS_TO_FEET)
     const runLevelId = resolveNodeLevelId(nodes, run)
@@ -471,7 +472,7 @@ export function auditSceneHvac(
     }
 
     // ACCA Manual D / IMC Airflow Velocity check (supply, return, exhaust, and fresh-air ERV)
-    const cfm = typeof run.airflowCfm === 'number' ? run.airflowCfm : 0
+    const cfm = typeof run.airflowCfm === 'number' && Number.isFinite(run.airflowCfm) ? run.airflowCfm : 0
     if (
       cfm > 0 &&
       (system === 'supply-trunk' ||
@@ -621,7 +622,7 @@ export function auditSceneHvac(
       isAtticDuct &&
       (system === 'supply-trunk' || system === 'supply-branch' || system === 'return-trunk' || system === 'return-branch')
     ) {
-      const insR = typeof run.insulationR === 'number' ? run.insulationR : 0
+      const insR = typeof run.insulationR === 'number' && Number.isFinite(run.insulationR) ? run.insulationR : 0
       if (insR < zoneSpec.ieccAtticDuctR) {
         push({
           severity: IECC_ATTIC_DUCT_INSULATION_RULE.severity,
@@ -687,7 +688,14 @@ export function auditSceneHvac(
     const tLvlId = resolveNodeLevelId(nodes, t)
     const lvlRooms = getRoomsForLevel(tLvlId)
     const lvlH = getLevelH(tLvlId)
-    const pos = Array.isArray(t.position) && t.position.length >= 3 ? t.position : null
+    const rawPos = Array.isArray(t.position) && t.position.length >= 3 ? t.position : null
+    const pos =
+      rawPos &&
+      Number.isFinite(Number(rawPos[0])) &&
+      Number.isFinite(Number(rawPos[1])) &&
+      Number.isFinite(Number(rawPos[2]))
+        ? rawPos
+        : null
     const termY = pos ? Number(pos[1]) : 0
     const matchingRooms = pos
       ? lvlRooms

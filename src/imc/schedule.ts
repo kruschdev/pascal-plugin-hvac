@@ -11,7 +11,13 @@ import {
   getHvacEquipmentElectricalDemand,
   resolveNodeLevelId,
 } from './framing-interop'
-import { extractRoomPolygons, extractWallSegments, polylineLengthM, resolveLevelHeightM } from './routing'
+import {
+  extractRoomPolygons,
+  extractWallSegments,
+  polylineLengthM,
+  resolveLevelHeightM,
+  resolveLowerWalledLevels,
+} from './routing'
 import {
   type InsulationTakeoffResult,
   type ManualJLoadResult,
@@ -215,21 +221,37 @@ export function buildHvacElectricalCoordination(
     }
   }
 
-  // Pass 2: Same-level proximity fallback requiring exact pole count, voltage match, and unclaimed device
+  // Pass 2: Same-level (and ground-level for upper-story grounded condensers) proximity fallback,
+  // sorted by ascending distance so closer pairs claim first without order-dependent stealing.
+  const groundLevelCache = new Map<string, string | null>()
+  const getGroundLevelId = (lvlId: string | null): string | null => {
+    const key = lvlId ?? '__all__'
+    if (groundLevelCache.has(key)) return groundLevelCache.get(key) ?? null
+    const gid = resolveLowerWalledLevels(nodes, lvlId).groundLevelId
+    groundLevelCache.set(key, gid)
+    return gid
+  }
+
+  const pass2Candidates: Array<{ unitId: string; dev: SceneNodeLike; dist: number }> = []
   for (const { node: n, demand } of poweredUnits) {
     if (matchedByUnit.has(n.id)) continue
     const nodeLevelId = resolveNodeLevelId(nodes, n)
     const pos = Array.isArray(n.position) && n.position.length >= 3 ? n.position : null
-    if (!pos) continue
+    if (!pos || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1]) || !Number.isFinite(pos[2])) continue
+    const allowedLevelIds = new Set<string | null>([nodeLevelId])
+    if (pos[1] < -0.1) {
+      const groundLevelId = getGroundLevelId(nodeLevelId)
+      if (groundLevelId) allowedLevelIds.add(groundLevelId)
+    }
 
     for (const d of elecDevices) {
       if (claimedDeviceIds.has(d.id)) continue
-      if (resolveNodeLevelId(nodes, d) !== nodeLevelId) continue
+      if (!allowedLevelIds.has(resolveNodeLevelId(nodes, d))) continue
       const dPos = Array.isArray(d.position) && d.position.length >= 3 ? d.position : null
-      if (!dPos) continue
+      if (!dPos || !Number.isFinite(dPos[0]) || !Number.isFinite(dPos[2])) continue
       const dist = Math.hypot(pos[0] - dPos[0], pos[2] - dPos[2])
-      const dPoles = typeof d.poles === 'number' ? d.poles : 1
-      const dAmps = typeof d.breakerAmps === 'number' ? d.breakerAmps : 15
+      const dPoles = typeof d.poles === 'number' && Number.isFinite(d.poles) ? d.poles : 1
+      const dAmps = typeof d.breakerAmps === 'number' && Number.isFinite(d.breakerAmps) ? d.breakerAmps : 15
       const panelNode = typeof d.panelId === 'string' ? nodes[d.panelId] : undefined
       const panelVS = typeof panelNode?.voltageSystem === 'string' ? panelNode.voltageSystem : undefined
       const derivedVoltage =
@@ -248,7 +270,7 @@ export function buildHvacElectricalCoordination(
               : dPoles >= 2
                 ? 240
                 : 120
-      const dVoltage = typeof d.voltage === 'number' ? d.voltage : derivedVoltage
+      const dVoltage = typeof d.voltage === 'number' && Number.isFinite(d.voltage) ? d.voltage : derivedVoltage
       if (dist > 1.8 || dPoles !== demand.poles || dVoltage !== demand.voltage || dAmps < demand.breakerAmps) continue
 
       if (demand.dedicatedCircuit) {
@@ -261,10 +283,14 @@ export function buildHvacElectricalCoordination(
         if (!isDedicatedKind && !isSingleLoadCircuit) continue
       }
 
-      matchedByUnit.set(n.id, d)
-      claimedDeviceIds.add(d.id)
-      break
+      pass2Candidates.push({ unitId: n.id, dev: d, dist })
     }
+  }
+  pass2Candidates.sort((a, b) => a.dist - b.dist || a.unitId.localeCompare(b.unitId) || a.dev.id.localeCompare(b.dev.id))
+  for (const cand of pass2Candidates) {
+    if (matchedByUnit.has(cand.unitId) || claimedDeviceIds.has(cand.dev.id)) continue
+    matchedByUnit.set(cand.unitId, cand.dev)
+    claimedDeviceIds.add(cand.dev.id)
   }
 
   return poweredUnits.map(({ node: n, demand }) => {
@@ -403,6 +429,7 @@ export function buildHvacSchedule(
   const levelIds = [...new Set(levelNodes.map((l) => l.id))]
   const activeLevelIds = levelIds.length > 0 ? levelIds : [null]
   let exteriorPerimeterLf = 0
+  let exteriorWallSqftAccum = 0
   let topLevelFootprintSqft = 0
   let levelsWithGeometry = 0
 
@@ -432,8 +459,10 @@ export function buildHvacSchedule(
       }
     }
     if (Number.isFinite(minX)) {
-      const perimM = 2 * ((maxX - minX) + (maxZ - minZ))
-      exteriorPerimeterLf += perimM * METERS_TO_FEET
+      const perimLf = 2 * ((maxX - minX) + (maxZ - minZ)) * METERS_TO_FEET
+      const lvlH = resolveLevelHeightM(nodes, lvlId)
+      exteriorPerimeterLf += perimLf
+      exteriorWallSqftAccum += perimLf * (lvlH * METERS_TO_FEET)
       const lvlSqft = conditionedLvlRooms.reduce((s, r) => s + r.areaSqft, 0)
       if (lvlSqft > 0) {
         topLevelFootprintSqft = lvlSqft
@@ -443,7 +472,7 @@ export function buildHvacSchedule(
     }
   }
   const perimeterLf = round2(exteriorPerimeterLf)
-  const exteriorWallSqft = round2(perimeterLf * (levelH * METERS_TO_FEET))
+  const exteriorWallSqft = round2(exteriorWallSqftAccum)
   const atticFootprintSqft =
     topLevelFootprintSqft > 0
       ? round2(topLevelFootprintSqft)
@@ -466,34 +495,36 @@ export function buildHvacSchedule(
   for (const n of all) {
     if (n.type === 'hvac:equipment') {
       equipmentCount += 1
-      if (typeof n.gasBtuh === 'number' && n.gasBtuh > 0) totalFurnaceGasBtuh += n.gasBtuh
+      if (typeof n.gasBtuh === 'number' && Number.isFinite(n.gasBtuh) && n.gasBtuh > 0) totalFurnaceGasBtuh += n.gasBtuh
       const k = String(n.equipmentKind ?? '')
       if (
         (k === 'heat-pump-condenser' || k === 'ac-condenser' || k === 'rooftop-package-unit' || k === 'mini-split-outdoor') &&
-        typeof n.coolingTons === 'number'
+        typeof n.coolingTons === 'number' &&
+        Number.isFinite(n.coolingTons) &&
+        n.coolingTons > 0
       ) {
         installedCoolingTons += n.coolingTons
       }
     } else if (n.type === 'hvac:terminal') {
       terminalCount += 1
       const tk = String(n.terminalKind ?? '')
-      const cfm = typeof n.designCfm === 'number' ? n.designCfm : 0
+      const cfm = typeof n.designCfm === 'number' && Number.isFinite(n.designCfm) && n.designCfm > 0 ? n.designCfm : 0
       if (tk.startsWith('supply-') || tk === 'mini-split-wall-head') installedSupplyCfm += cfm
       if (tk === 'return-grille') installedReturnCfm += cfm
     } else if (n.type === 'hvac:duct-run') {
       const system = (n.system as HvacDuctSystem) || 'supply-branch'
       const material = (n.material as DuctMaterial) || 'galvanized-sheet'
       const shape = (n.shape as DuctShape) || 'round'
-      const widthIn = typeof n.width === 'number' ? n.width : 14
-      const heightIn = typeof n.height === 'number' ? n.height : 8
-      const diameterIn = typeof n.diameter === 'number' ? n.diameter : 6
+      const widthIn = typeof n.width === 'number' && Number.isFinite(n.width) && n.width > 0 ? n.width : 14
+      const heightIn = typeof n.height === 'number' && Number.isFinite(n.height) && n.height > 0 ? n.height : 8
+      const diameterIn = typeof n.diameter === 'number' && Number.isFinite(n.diameter) && n.diameter > 0 ? n.diameter : 6
       const sizeLabel =
         shape === 'rectangular'
           ? `${widthIn}"x${heightIn}"`
           : `${diameterIn}" dia`
       const path = Array.isArray(n.path) ? (n.path as ReadonlyArray<readonly [number, number, number]>) : []
       const lengthFt = polylineLengthM(path) * METERS_TO_FEET
-      const cfm = typeof n.airflowCfm === 'number' ? n.airflowCfm : 0
+      const cfm = typeof n.airflowCfm === 'number' && Number.isFinite(n.airflowCfm) && n.airflowCfm > 0 ? n.airflowCfm : 0
       const isAirDuct =
         system === 'supply-trunk' ||
         system === 'supply-branch' ||
@@ -559,7 +590,7 @@ export function buildHvacSchedule(
 
 function csvEscape(v: string | number): string {
   const s = String(v)
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
 export function formatHvacScheduleCsv(schedule: HvacSchedule): string {

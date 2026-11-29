@@ -107,14 +107,23 @@ export function buildHvacBom(
   options: HvacPricingOptions = {},
 ): HvacBomResult {
   const {
-    laborRateUsd = 120,
-    materialMarkupPct = 0,
-    salesTaxPct = 0,
     codeEdition = 'IMC-2021',
     climateZone = '4A',
     occupancy = 'residential',
     includeInsulation = false,
   } = options
+  const laborRateUsd =
+    typeof options.laborRateUsd === 'number' && Number.isFinite(options.laborRateUsd)
+      ? Math.max(0, options.laborRateUsd)
+      : 120
+  const materialMarkupPct =
+    typeof options.materialMarkupPct === 'number' && Number.isFinite(options.materialMarkupPct)
+      ? Math.max(0, options.materialMarkupPct)
+      : 0
+  const salesTaxPct =
+    typeof options.salesTaxPct === 'number' && Number.isFinite(options.salesTaxPct)
+      ? Math.max(0, options.salesTaxPct)
+      : 0
   const schedule = options.schedule ?? buildHvacSchedule(nodes, { codeEdition, climateZone, occupancy })
   const all = Object.values(nodes)
   const lines: HvacBomLine[] = []
@@ -265,7 +274,7 @@ export function buildHvacBom(
 
 function csvEscape(v: string | number): string {
   const s = String(v)
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
 export function formatHvacBomCsv(bom: HvacBomResult): string {

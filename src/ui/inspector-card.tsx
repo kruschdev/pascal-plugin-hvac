@@ -94,23 +94,31 @@ export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
   const demand = raw.electricalDemand as ElectricalPowerDemand | null | undefined
   const gasBtuh = typeof raw.gasBtuh === 'number' ? raw.gasBtuh : 0
 
+  const hasError = nodeFindings.some((f) => f.severity === 'error')
+  const hasWarning = nodeFindings.some((f) => f.severity === 'warning')
+  const hasInfo = nodeFindings.length > 0 && !hasError && !hasWarning
+
   return (
     <div style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
       <div
         style={{
           padding: '6px 8px',
           borderRadius: 6,
-          background: nodeFindings.some((f) => f.severity === 'error')
+          background: hasError
             ? 'rgba(239,68,68,0.18)'
-            : nodeFindings.length > 0
+            : hasWarning
               ? 'rgba(245,158,11,0.18)'
-              : 'rgba(34,197,94,0.15)',
+              : hasInfo
+                ? 'rgba(56,189,248,0.15)'
+                : 'rgba(34,197,94,0.15)',
           border: `1px solid ${
-            nodeFindings.some((f) => f.severity === 'error')
+            hasError
               ? '#ef4444'
-              : nodeFindings.length > 0
+              : hasWarning
                 ? '#f59e0b'
-                : '#22c55e'
+                : hasInfo
+                  ? '#38bdf8'
+                  : '#22c55e'
           }`,
           display: 'flex',
           justifyContent: 'space-between',
@@ -120,11 +128,13 @@ export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
         }}
       >
         <span>
-          {nodeFindings.some((f) => f.severity === 'error')
+          {hasError
             ? `NOT TO CODE (${nodeFindings.length})`
-            : nodeFindings.length > 0
+            : hasWarning
               ? `WARNINGS (${nodeFindings.length})`
-              : `${codeEdition} COMPLIANT`}
+              : hasInfo
+                ? `INFO (${nodeFindings.length})`
+                : `${codeEdition} COMPLIANT`}
         </span>
         <button
           type="button"

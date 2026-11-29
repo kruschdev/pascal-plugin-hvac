@@ -126,30 +126,34 @@ export default function HvacHostPanel() {
       setStatusMsg('Create a building level first before auto-populating HVAC.')
       return
     }
-    const outcome = hvacAgentOperations.hvac_autopopulate(
-      nodes,
-      {
-        levelId,
-        codeEdition,
-        occupancy,
-        climateZone,
-        systemType,
-        plenumLocation,
-        includeErv,
-        includeExhaustFans,
-        clearExisting: true,
-      },
-      { activeLevelId: levelId },
-    )
-    runAsSingleSceneHistoryStep(useScene, () => {
-      if (outcome.changes?.delete && outcome.changes.delete.length > 0) {
-        deleteNodes(outcome.changes.delete as never)
-      }
-      if (outcome.changes?.create && outcome.changes.create.length > 0) {
-        createNodes(outcome.changes.create as never)
-      }
-    })
-    setStatusMsg(String(outcome.result.summary))
+    try {
+      const outcome = hvacAgentOperations.hvac_autopopulate(
+        nodes,
+        {
+          levelId,
+          codeEdition,
+          occupancy,
+          climateZone,
+          systemType,
+          plenumLocation,
+          includeErv,
+          includeExhaustFans,
+          clearExisting: true,
+        },
+        { activeLevelId: levelId },
+      )
+      runAsSingleSceneHistoryStep(useScene, () => {
+        if (outcome.changes?.delete && outcome.changes.delete.length > 0) {
+          deleteNodes(outcome.changes.delete as never)
+        }
+        if (outcome.changes?.create && outcome.changes.create.length > 0) {
+          createNodes(outcome.changes.create as never)
+        }
+      })
+      setStatusMsg(String(outcome.result.summary))
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to auto-populate HVAC on active level.')
+    }
   }
 
   const clearHvac = () => {
@@ -179,16 +183,20 @@ export default function HvacHostPanel() {
       setStatusMsg('Create a building level first before placing HVAC equipment.')
       return
     }
-    const mountY = HVAC_EQUIPMENT_SPECS[selectedEq]?.defaultMountY ?? 0
-    const outcome = hvacAgentOperations.hvac_place_equipment(
-      nodes,
-      { levelId, equipmentKind: selectedEq, position: [1.0, mountY, 1.0], occupancy },
-      { activeLevelId: levelId },
-    )
-    const created = outcome.changes?.create?.[0]
-    if (created) {
-      createNode(created.node, created.parentId as never)
-      setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+    try {
+      const mountY = HVAC_EQUIPMENT_SPECS[selectedEq]?.defaultMountY ?? 0
+      const outcome = hvacAgentOperations.hvac_place_equipment(
+        nodes,
+        { levelId, equipmentKind: selectedEq, position: [1.0, mountY, 1.0], occupancy },
+        { activeLevelId: levelId },
+      )
+      const created = outcome.changes?.create?.[0]
+      if (created) {
+        createNode(created.node, created.parentId as never)
+        setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to place HVAC equipment.')
     }
   }
 
@@ -197,15 +205,19 @@ export default function HvacHostPanel() {
       setStatusMsg('Create a building level first before placing plenums.')
       return
     }
-    const outcome = hvacAgentOperations.hvac_place_plenum(
-      nodes,
-      { levelId, plenumKind: selectedPlenum, position: [1.0, 1.75, 1.0] },
-      { activeLevelId: levelId },
-    )
-    const created = outcome.changes?.create?.[0]
-    if (created) {
-      createNode(created.node, created.parentId as never)
-      setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+    try {
+      const outcome = hvacAgentOperations.hvac_place_plenum(
+        nodes,
+        { levelId, plenumKind: selectedPlenum, position: [1.0, 1.75, 1.0] },
+        { activeLevelId: levelId },
+      )
+      const created = outcome.changes?.create?.[0]
+      if (created) {
+        createNode(created.node, created.parentId as never)
+        setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to place HVAC plenum.')
     }
   }
 
@@ -231,16 +243,20 @@ export default function HvacHostPanel() {
       setStatusMsg('Create a building level first before placing terminals.')
       return
     }
-    const mountY = HVAC_TERMINAL_SPECS[selectedTerm]?.defaultMountY ?? 2.55
-    const outcome = hvacAgentOperations.hvac_place_terminal(
-      nodes,
-      { levelId, terminalKind: selectedTerm, position: [1.5, mountY, 1.5] },
-      { activeLevelId: levelId },
-    )
-    const created = outcome.changes?.create?.[0]
-    if (created) {
-      createNode(created.node, created.parentId as never)
-      setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+    try {
+      const mountY = HVAC_TERMINAL_SPECS[selectedTerm]?.defaultMountY ?? 2.55
+      const outcome = hvacAgentOperations.hvac_place_terminal(
+        nodes,
+        { levelId, terminalKind: selectedTerm, position: [1.5, mountY, 1.5] },
+        { activeLevelId: levelId },
+      )
+      const created = outcome.changes?.create?.[0]
+      if (created) {
+        createNode(created.node, created.parentId as never)
+        setStatusMsg(`Placed ${String(outcome.result.name)}.`)
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to place HVAC terminal.')
     }
   }
 

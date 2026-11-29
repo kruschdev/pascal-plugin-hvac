@@ -372,15 +372,33 @@ export default function HvacScheduleView() {
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
             <label>
               Labor $/hr:{' '}
-              <input type="number" value={laborRateUsd} onChange={(e) => setLaborRateUsd(Number(e.target.value) || 0)} style={numInputStyle} />
+              <input
+                type="number"
+                min={0}
+                value={laborRateUsd}
+                onChange={(e) => setLaborRateUsd(Math.max(0, Number(e.target.value) || 0))}
+                style={numInputStyle}
+              />
             </label>
             <label>
               Markup %:{' '}
-              <input type="number" value={materialMarkupPct} onChange={(e) => setMaterialMarkupPct(Number(e.target.value) || 0)} style={numInputStyle} />
+              <input
+                type="number"
+                min={0}
+                value={materialMarkupPct}
+                onChange={(e) => setMaterialMarkupPct(Math.max(0, Number(e.target.value) || 0))}
+                style={numInputStyle}
+              />
             </label>
             <label>
               Tax %:{' '}
-              <input type="number" value={salesTaxPct} onChange={(e) => setSalesTaxPct(Number(e.target.value) || 0)} style={numInputStyle} />
+              <input
+                type="number"
+                min={0}
+                value={salesTaxPct}
+                onChange={(e) => setSalesTaxPct(Math.max(0, Number(e.target.value) || 0))}
+                style={numInputStyle}
+              />
             </label>
             <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <input type="checkbox" checked={includeInsulation} onChange={(e) => setIncludeInsulation(e.target.checked)} />
