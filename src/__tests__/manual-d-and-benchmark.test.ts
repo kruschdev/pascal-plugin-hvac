@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { hvacAgentOperations } from '../agent-operations'
+import { HvacDuctRunNode } from '../nodes/duct-run'
 import {
   DuctNetworkSizingError,
   MANUAL_D_FRICTION_WEDGE_IN_WG_PER_100FT,
@@ -16,6 +17,7 @@ import {
   getAshrae901AssemblyDefaults,
   gradeExistingDuctSection,
   gradeMechanicalPlanEdit,
+  planHvacAutoPopulate,
   pointInBenchmarkPolygon,
   resolveSolarOrientationBucket,
   sizeManualDDuctNetwork,
@@ -233,10 +235,10 @@ describe('ACCA Manual D ASP/TEL Friction-Rate Solver, Flat-Oval De & Connected D
     const liveSizing = hvacAgentOperations.hvac_size_duct_network(populated as never, {
       occupancy: 'residential',
       defaultMaterial: 'flex-r8',
-      toleranceM: 1.5,
     })
     expect(liveSizing.result.source).toBe('scene')
-    expect(liveSizing.result.summary.sizedSegments).toBeGreaterThanOrEqual(1)
+    expect(liveSizing.result.summary.sizedSegments).toBeGreaterThanOrEqual(4)
+    expect(liveSizing.result.findings.filter((f) => f.code === 'no-equipment-path')).toHaveLength(0)
 
     // 2. Explicit Manual D network mode
     const explicit = hvacAgentOperations.hvac_size_duct_network(scene, {
@@ -698,5 +700,117 @@ describe('Round 4 Deep Adversarial Audit Regressions (R4-BUG-01..06, R4-OPT-01..
     expect(gymVent.spaces[0]!.occupants).toBe(7)
     expect(gymVent.spaces[0]!.raCfmPerSqft).toBe(0.18)
     expect(gymVent.spaces[0]!.vbzCfm).toBe(320) // 20*7 + 0.18*1000 = 140 + 180 = 320
+  })
+})
+
+describe('Round 5 Deep Adversarial Audit Regressions (R5-BUG-01..06, R5-OPT-01..02)', () => {
+  test('R5-BUG-01 & R5-OPT-02: extractSceneDuctNetwork connects vertical AHU, horizontal attic AHU, gas furnace & RTU at default 0.15 m tolerance', () => {
+    const withMech = {
+      lvl1: { id: 'lvl1', type: 'level', height: 2.7 },
+      z1: { id: 'z1', type: 'zone', name: 'Living Room', parentId: 'lvl1', polygon: [[0, 0], [6, 0], [6, 5], [0, 5]] },
+      z2: { id: 'z2', type: 'zone', name: 'Master Bedroom', parentId: 'lvl1', polygon: [[6, 0], [11, 0], [11, 5], [6, 5]] },
+      z3: { id: 'z3', type: 'zone', name: 'Mechanical Closet', parentId: 'lvl1', polygon: [[0, 5], [3, 5], [3, 8], [0, 8]] },
+      z4: { id: 'z4', type: 'zone', name: 'Bathroom', parentId: 'lvl1', polygon: [[3, 5], [6, 5], [6, 8], [3, 8]] },
+      w1: { id: 'w1', type: 'wall', parentId: 'lvl1', start: [0, 0], end: [11, 0], height: 2.7 },
+      w2: { id: 'w2', type: 'wall', parentId: 'lvl1', start: [11, 0], end: [11, 8], height: 2.7 },
+      w3: { id: 'w3', type: 'wall', parentId: 'lvl1', start: [11, 8], end: [0, 8], height: 2.7 },
+      w4: { id: 'w4', type: 'wall', parentId: 'lvl1', start: [0, 8], end: [0, 0], height: 2.7 },
+    }
+    const noMech = {
+      ...withMech,
+      z3: { id: 'z3', type: 'zone', name: 'Kitchen', parentId: 'lvl1', polygon: [[0, 5], [6, 5], [6, 8], [0, 8]] },
+      z4: { id: 'z4', type: 'zone', name: 'Bathroom', parentId: 'lvl1', polygon: [[6, 5], [11, 5], [11, 8], [6, 8]] },
+    }
+
+    const scenarios = [
+      { base: withMech, opts: { levelId: 'lvl1', systemType: 'split-heat-pump' as const }, occupancy: 'residential' as const },
+      { base: noMech, opts: { levelId: 'lvl1', systemType: 'split-heat-pump' as const }, occupancy: 'residential' as const },
+      { base: withMech, opts: { levelId: 'lvl1', systemType: 'split-gas-furnace' as const }, occupancy: 'residential' as const },
+      { base: noMech, opts: { levelId: 'lvl1', systemType: 'rooftop-package' as const, occupancy: 'commercial' as const }, occupancy: 'commercial' as const },
+    ]
+
+    for (const sc of scenarios) {
+      const plan = planHvacAutoPopulate(sc.base as never, sc.opts)
+      const scene: Record<string, Record<string, unknown>> = { ...sc.base }
+      for (const eq of plan.equipment) scene[eq.id] = { ...eq, type: 'hvac:equipment' }
+      for (const pl of plan.plenums) scene[pl.id] = { ...pl, type: 'hvac:plenum' }
+      for (const t of plan.terminals) scene[t.id] = { ...t, type: 'hvac:terminal' }
+      for (const d of plan.ductRuns) scene[d.id] = { ...d, type: 'hvac:duct-run' }
+
+      const items = extractSceneDuctNetwork(scene as never) // Default 0.15 m tolerance
+      const sizing = sizeManualDDuctNetwork(items, { occupancy: sc.occupancy })
+      expect(sizing.summary.sizedSegments).toBeGreaterThanOrEqual(8)
+      expect(sizing.findings.filter((f) => f.code === 'no-equipment-path')).toHaveLength(0)
+    }
+  })
+
+  test('R5-BUG-02..06 & R5-OPT-01: Benchmark info-CFM & NaN mutation guard, hvac:duct-run 36" cap, zero-TEL throw, refuse on bad tolerance, array metadata safety', () => {
+    const suite = createBranchingHvacBenchmarkSuite()
+
+    // R5-BUG-02: Non-supply terminal with requiredCfm: null emits info in duct-network and must NOT fail validateBenchmarkPlan
+    const baseOracle = structuredClone(suite[0]!.oracle)
+    const planWithNullReturn = {
+      ...baseOracle,
+      terminals: [
+        ...baseOracle.terminals,
+        {
+          id: 'RET-1',
+          spaceId: 'SP-1',
+          airflowType: 'return' as const,
+          position: [5, 5] as const,
+          requiredCfm: null,
+          connectedItemRefs: [] as const,
+        },
+      ],
+    }
+    const retFindings = validateBenchmarkPlan(planWithNullReturn)
+    expect(retFindings.filter((f) => f.severity === 'error')).toHaveLength(0)
+
+    // R5-BUG-03: buildDuctResizePatches respects HvacDuctRunNode max diameter (36") while native duct-segment allows 48"
+    const bigPluginScene: Record<string, Record<string, unknown>> = {
+      hvaceq_1: { id: 'hvaceq_1', type: 'hvac:equipment', equipmentKind: 'air-handler', position: [0, 0, 0] },
+      hvacduct_1: { id: 'hvacduct_1', type: 'hvac:duct-run', system: 'supply-trunk', shape: 'round', diameter: 12, path: [[0, 0, 0], [5, 0, 0]], metadata: [] },
+      hvacterm_1: { id: 'hvacterm_1', type: 'hvac:terminal', terminalKind: 'supply-ceiling-diffuser', position: [5, 0, 0], designCfm: 7000 },
+      hvacterm_2: { id: 'hvacterm_2', type: 'hvac:terminal', terminalKind: 'supply-ceiling-diffuser', position: [5, 0, 0], designCfm: 7000 },
+    }
+    const bigSizing = sizeManualDDuctNetwork(extractSceneDuctNetwork(bigPluginScene as never), { occupancy: 'commercial' })
+    const bigBatch = buildDuctResizePatches(bigPluginScene as never, bigSizing)
+    expect(bigBatch.patchedDiameterCount).toBe(0)
+    expect(bigBatch.skipped.some((s) => s.nodeId === 'hvacduct_1' && s.reason === 'diameter-out-of-host-range')).toBe(true)
+    expect(bigBatch.patches[0]?.data.diameter).toBeUndefined()
+    expect(HvacDuctRunNode.safeParse({ ...bigPluginScene.hvacduct_1, metadata: bigBatch.patches[0]?.data.metadata }).success).toBe(true)
+
+    // R5-OPT-01: Prototype-polluting metadataKey is rejected; malformed non-string node.id does not crash extractSceneDuctNetwork
+    expect(() => buildDuctResizePatches(bigPluginScene as never, bigSizing, { metadataKey: '__proto__' })).toThrow(DuctNetworkSizingError)
+    expect(() => extractSceneDuctNetwork({ bad: { type: 'hvac:equipment', position: [0, 0, 0] } } as never)).not.toThrow()
+
+    // R5-BUG-04: Zero-TEL clean supply path with fan supplied throws missing-length instead of silently falling back to 0.08
+    expect(() =>
+      sizeManualDDuctNetwork(
+        [
+          { id: 'eq', elementRef: 'EQ', kind: 'equipment', airflowType: 'unknown', connectedItemRefs: ['S1'] },
+          { id: 's1', elementRef: 'S1', kind: 'segment', airflowType: 'supply', lengthFt: 0, connectedItemRefs: ['EQ', 'T1'] },
+          { id: 't1', elementRef: 'T1', kind: 'terminal', airflowType: 'supply', requiredCfm: 100, equivalentLengthFt: 0, connectedItemRefs: ['S1'] },
+        ],
+        { fan: { externalStaticInWg: 0.5, componentLossesInWg: { coil: 0.2 } } },
+      ),
+    ).toThrow(DuctNetworkSizingError)
+
+    // R5-BUG-05: hvac_size_duct_network converts extractSceneDuctNetwork errors via refuse() (not raw DuctNetworkSizingError)
+    let caught: unknown = null
+    try {
+      hvacAgentOperations.hvac_size_duct_network({} as never, { toleranceM: -1 })
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeDefined()
+    expect(caught instanceof DuctNetworkSizingError).toBe(false)
+
+    // R5-BUG-06: Mutating locked requiredCfm from null to NaN or Infinity is caught by checkMutationBoundary
+    const starterPlan = structuredClone(suite[0]!.oracle)
+    ;(starterPlan.terminals[0] as { requiredCfm: number | null }).requiredCfm = null
+    const nanMut = structuredClone(starterPlan)
+    ;(nanMut.terminals[0] as { requiredCfm: number | null }).requiredCfm = Number.NaN
+    expect(checkMutationBoundary(starterPlan, nanMut, {}).length).toBeGreaterThan(0)
   })
 })

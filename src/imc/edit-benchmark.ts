@@ -146,9 +146,10 @@ export function pointInBenchmarkPolygon(point: Point2D, polygon: readonly Point2
   return inside
 }
 
-/** Canonical, key-order-independent JSON serialization (safe for `undefined`). */
+/** Canonical, key-order-independent JSON serialization (preserves `undefined`, `NaN`, `Infinity`, and `-Infinity`). */
 function stableJson(value: unknown): string {
   if (value === undefined) return 'undefined'
+  if (typeof value === 'number' && !Number.isFinite(value)) return String(value)
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
   if (Array.isArray(value)) return `[${value.map((v) => stableJson(v)).join(',')}]`
   const rec = value as Record<string, unknown>
@@ -436,7 +437,7 @@ export function validateBenchmarkPlan(
           itemId: f.itemId,
           message: f.message,
         })
-      } else if (f.code === 'missing-required-cfm') {
+      } else if (f.code === 'missing-required-cfm' && f.severity === 'error') {
         findings.push({
           check: 'cfm-conservation',
           severity: 'error',

@@ -7,7 +7,7 @@ I designed `@kruschdev/pascal-plugin-hvac` around six strict subpath exports ver
 1. `./imc` (`src/imc/*`): Pure engineering calculations, obstacle-aware routing, framing clearance analysis, code auditing, scheduling, and priced BOMs. Contains zero React, zero Three.js, and zero `@pascal-app/*` imports so it runs in Node.js, Bun, Cloudflare Workers, or browser workers.
 2. `./cad` (`src/cad/*`): Clean-room MIT procedural Three.js geometry builders with a lazy getter-backed material pool. Contains zero React and zero `@pascal-app/*` imports.
 3. `./render` (`src/render.ts` + `src/nodes/*`): Read-only Pascal Plugin API v1 manifest registering `hvac:equipment`, `hvac:plenum`, `hvac:terminal`, and `hvac:duct-run`. Contains zero `@pascal-app/editor` or `next` imports so standalone 3D viewers can render saved scenes without the editor bundle.
-4. `./agent-tools` (`src/agent-tools.ts`): Pure Zod v4 input schemas for the 8 HVAC tools. Contains zero Three.js, React, or editor imports.
+4. `./agent-tools` (`src/agent-tools.ts`): Pure Zod v4 input schemas for the 9 HVAC tools. Contains zero Three.js, React, or editor imports.
 5. `./agent-operations` (`src/agent-operations.ts`): Pure scene-graph functions returning `{ result, changes }` for single-undo-step editor execution or headless MCP execution.
 6. `.` (`src/index.ts` + `src/ui/*`): Full Pascal Editor integration (left-rail `HvacHostPanel`, 6-tab `HvacScheduleView`, `HvacInspectorCard`, `HvacChatCard`, and interactive WebGL `AirHandlerCutawayView`).
 

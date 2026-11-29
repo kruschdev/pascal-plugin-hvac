@@ -12,7 +12,7 @@
  */
 
 import { flatOvalEquivalentDiameterIn } from './sizing'
-import { type DuctMaterial, INCHES_TO_METERS, METERS_TO_FEET, type OccupancyType } from './tables'
+import { type DuctMaterial, HVAC_EQUIPMENT_SPECS, INCHES_TO_METERS, METERS_TO_FEET, type OccupancyType } from './tables'
 
 /** Default low-velocity equal-friction target, in. w.g. per 100 ft. */
 export const DEFAULT_EQUAL_FRICTION_RATE_PER_100FT = 0.08
@@ -874,7 +874,7 @@ export function sizeManualDDuctNetwork(
     }
 
     let criticalPaths: EffectivePathSummary[] = []
-    let criticalTel = 0
+    let criticalTel = -1
     for (const eqRef of [...longestByEquipment.keys()].sort()) {
       const paths = [...longestByEquipment.get(eqRef)!.values()].sort((a, b) => a.airflowType.localeCompare(b.airflowType))
       const tel = paths.reduce((sum, p) => sum + p.effectiveLengthFt, 0)
@@ -1073,6 +1073,13 @@ export type LooseSceneNode = {
   diameter2?: number
   width?: number
   height?: number
+  widthIn?: number
+  heightIn?: number
+  depthIn?: number
+  heightM?: number
+  orientation?: string
+  sourceNodeId?: string
+  targetNodeId?: string
   angle?: number
   branchAngle?: number
   designCfm?: number
@@ -1085,7 +1092,9 @@ export type LooseSceneNode = {
 }
 
 const NATIVE_TERMINAL_COLLAR_M = 0.12
-const HOST_ROUND_DIAMETER_RANGE_IN = { min: 2, max: 48 } as const
+const NATIVE_HOST_ROUND_DIAMETER_RANGE_IN = { min: 2, max: 48 } as const
+const PLUGIN_HOST_ROUND_DIAMETER_RANGE_IN = { min: 2, max: 36 } as const
+const FORBIDDEN_METADATA_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 const add3 = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 const scale3 = (v: Vec3, k: number): Vec3 => [v[0] * k, v[1] * k, v[2] * k]
@@ -1130,16 +1139,16 @@ function readTerminalCfmFromNode(node: LooseSceneNode): number | null {
   const fromAirflow = positiveFiniteNumber(node.airflowCfm)
   if (fromAirflow !== null) return fromAirflow
   const meta = node.metadata
-  if (!meta || typeof meta !== 'object') return null
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null
   const fromDirect = positiveFiniteNumber(meta.requiredCfm ?? meta.cfm)
   if (fromDirect !== null) return fromDirect
   const openmep = meta.openmep as Record<string, unknown> | undefined
-  if (openmep && typeof openmep === 'object') {
+  if (openmep && typeof openmep === 'object' && !Array.isArray(openmep)) {
     const v = positiveFiniteNumber(openmep.requiredCfm)
     if (v !== null) return v
   }
   const manualD = meta.manualD as Record<string, unknown> | undefined
-  if (manualD && typeof manualD === 'object') {
+  if (manualD && typeof manualD === 'object' && !Array.isArray(manualD)) {
     const v = positiveFiniteNumber(manualD.requiredCfm)
     if (v !== null) return v
   }
@@ -1261,10 +1270,14 @@ export function extractSceneDuctNetwork(
     throw new DuctNetworkSizingError('invalid-tolerance', toleranceM, `toleranceM must be finite and >= 0, got ${toleranceM}.`)
   }
   const rawItems: ManualDNetworkItem[] = []
+  const rawItemAirflow = new Map<string, NetworkAirflowType>()
   const ports: DuctPortRef[] = []
   const segmentPolylines: Array<{ itemRef: string; airflowType: NetworkAirflowType; path: ReadonlyArray<Vec3> }> = []
+  const explicitLinks: Array<{ fromRef: string; toRef: string; airflowType: NetworkAirflowType }> = []
 
-  const sortedNodes = Object.values(nodes).sort((a, b) => a.id.localeCompare(b.id))
+  const sortedNodes = Object.values(nodes)
+    .filter((n): n is LooseSceneNode => Boolean(n && typeof n === 'object' && typeof n.id === 'string' && n.id.length > 0))
+    .sort((a, b) => a.id.localeCompare(b.id))
 
   for (const node of sortedNodes) {
     if (node.type === 'hvac:equipment' && isFiniteVec3(node.position)) {
@@ -1283,12 +1296,49 @@ export function extractSceneDuctNetwork(
         const airflowType: NetworkAirflowType =
           kind === 'bath-exhaust-fan' || kind === 'range-hood' ? 'exhaust' : 'unknown'
         rawItems.push({ id: node.id, elementRef: node.id, kind: 'equipment', airflowType, connectedItemRefs: [] })
+        rawItemAirflow.set(node.id, airflowType)
         ports.push({ itemRef: node.id, position: node.position, airflowType })
-        ports.push({
-          itemRef: node.id,
-          position: [node.position[0], node.position[1] + 1.5, node.position[2]],
-          airflowType,
-        })
+
+        const yaw = extractYawRad(node.rotation)
+        const spec = HVAC_EQUIPMENT_SPECS[kind as keyof typeof HVAC_EQUIPMENT_SPECS]
+        const [wM, hM, dM] = spec?.dimensionsM ?? [0.56, 1.38, 0.56]
+
+        if (kind === 'rooftop-package-unit') {
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0.32, -0.45, 0], yaw)), airflowType: 'supply' })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0.32, -0.6, 0], yaw)), airflowType: 'supply' })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-0.38, -0.45, 0], yaw)), airflowType: 'return' })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-0.38, -0.6, 0], yaw)), airflowType: 'return' })
+        } else if (node.orientation === 'horizontal') {
+          const horizH = positiveFiniteNumber(node.heightM) ?? 0.52
+          const horizPortY = 0.05 + Math.min(0.24, horizH * 0.35)
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0.66, horizPortY, 0], yaw)), airflowType: 'supply' })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-0.66, horizPortY, 0], yaw)), airflowType: 'return' })
+        } else if (kind === 'erv-ventilator' || kind === 'dehumidifier-whole-house') {
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-wM / 2, hM * 0.5, 0], yaw)), airflowType })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([wM / 2, hM * 0.5, 0], yaw)), airflowType })
+        } else if (kind === 'bath-exhaust-fan' || kind === 'range-hood') {
+          ports.push({
+            itemRef: node.id,
+            position: [node.position[0], node.position[1] + hM * 0.5, node.position[2]],
+            airflowType,
+          })
+        } else {
+          // Vertical air-handler / gas-furnace: top supply collar + 4 side return faces at y + 0.25 m
+          ports.push({
+            itemRef: node.id,
+            position: [node.position[0], node.position[1] + hM, node.position[2]],
+            airflowType: 'supply',
+          })
+          ports.push({
+            itemRef: node.id,
+            position: [node.position[0], node.position[1] + hM + 0.12, node.position[2]],
+            airflowType: 'supply',
+          })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-wM / 2, 0.25, 0], yaw)), airflowType: 'return' })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([wM / 2, 0.25, 0], yaw)), airflowType: 'return' })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0.25, -dM / 2], yaw)), airflowType: 'return' })
+          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0.25, dM / 2], yaw)), airflowType: 'return' })
+        }
       }
     } else if (node.type === 'hvac-equipment' && isFiniteVec3(node.position)) {
       if (node.equipmentType === 'condenser') continue
@@ -1296,6 +1346,7 @@ export function extractSceneDuctNetwork(
       const w = positiveFiniteNumber(node.width) ?? 0.6
       const h = positiveFiniteNumber(node.height) ?? 1.4
       rawItems.push({ id: node.id, elementRef: node.id, kind: 'equipment', airflowType: 'unknown', connectedItemRefs: [] })
+      rawItemAirflow.set(node.id, 'unknown')
       ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, h, 0], rotYRad)), airflowType: 'supply' })
       ports.push({ itemRef: node.id, position: add3(node.position, rotY([-w / 2, h * 0.35, 0], rotYRad)), airflowType: 'return' })
     } else if (node.type === 'hvac:plenum' && isFiniteVec3(node.position)) {
@@ -1313,7 +1364,15 @@ export function extractSceneDuctNetwork(
         equivalentLengthFt: 25,
         connectedItemRefs: [],
       })
+      rawItemAirflow.set(node.id, airflowType)
+      const yaw = extractYawRad(node.rotation)
+      const halfW = ((positiveFiniteNumber(node.widthIn) ?? 18) * INCHES_TO_METERS) / 2
+      const halfD = ((positiveFiniteNumber(node.depthIn) ?? 24) * INCHES_TO_METERS) / 2
       ports.push({ itemRef: node.id, position: node.position, airflowType })
+      ports.push({ itemRef: node.id, position: add3(node.position, rotY([-halfW, 0, 0], yaw)), airflowType })
+      ports.push({ itemRef: node.id, position: add3(node.position, rotY([halfW, 0, 0], yaw)), airflowType })
+      ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0, -halfD], yaw)), airflowType })
+      ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0, halfD], yaw)), airflowType })
     } else if (node.type === 'duct-fitting' && isFiniteVec3(node.position)) {
       const airflowType = mapDuctSystemToAirflow(node.system)
       if (airflowType === null) continue
@@ -1331,6 +1390,7 @@ export function extractSceneDuctNetwork(
         equivalentLengthFt: eqLen,
         connectedItemRefs: [],
       })
+      rawItemAirflow.set(node.id, airflowType)
       for (const pt of nativeFittingPortPositions(node)) {
         ports.push({ itemRef: node.id, position: pt, airflowType })
       }
@@ -1348,6 +1408,7 @@ export function extractSceneDuctNetwork(
         equivalentLengthFt: eqLen,
         connectedItemRefs: [],
       })
+      rawItemAirflow.set(node.id, airflowType)
       if (node.type === 'duct-terminal') {
         const rotYRad = extractYawRad(node.rotation)
         const mountOffset: Vec3 =
@@ -1397,10 +1458,18 @@ export function extractSceneDuctNetwork(
         existing,
         connectedItemRefs: [],
       })
+      rawItemAirflow.set(node.id, airflowType)
       // Register ONLY endpoints for port-to-port matching so parallel ducts in adjacent bays never fuse
       ports.push({ itemRef: node.id, position: node.path[0]!, airflowType })
       ports.push({ itemRef: node.id, position: node.path[node.path.length - 1]!, airflowType })
       segmentPolylines.push({ itemRef: node.id, airflowType, path: node.path })
+
+      if (typeof node.sourceNodeId === 'string' && node.sourceNodeId.length > 0) {
+        explicitLinks.push({ fromRef: node.id, toRef: node.sourceNodeId, airflowType })
+      }
+      if (typeof node.targetNodeId === 'string' && node.targetNodeId.length > 0) {
+        explicitLinks.push({ fromRef: node.id, toRef: node.targetNodeId, airflowType })
+      }
     }
   }
 
@@ -1409,7 +1478,7 @@ export function extractSceneDuctNetwork(
   // Tap-snap branch/plenum endpoints that land directly on the interior of a compatible duct segment
   const tolSq = toleranceM * toleranceM
   const adjSet = new Map<string, Set<string>>()
-  for (const [k, list] of adj.entries()) adjSet.set(k, new Set(list))
+  for (const item of rawItems) adjSet.set(item.elementRef, new Set(adj.get(item.elementRef) ?? []))
   for (const port of ports) {
     const pSys = port.airflowType ?? 'unknown'
     for (const seg of segmentPolylines) {
@@ -1424,6 +1493,16 @@ export function extractSceneDuctNetwork(
         }
       }
     }
+  }
+
+  // Wire explicit compatible `sourceNodeId` / `targetNodeId` topology pointers emitted by `hvac:duct-run`
+  for (const link of explicitLinks) {
+    if (link.toRef === link.fromRef) continue
+    const targetSys = rawItemAirflow.get(link.toRef)
+    if (targetSys === undefined) continue
+    if (link.airflowType !== 'unknown' && targetSys !== 'unknown' && link.airflowType !== targetSys) continue
+    adjSet.get(link.fromRef)?.add(link.toRef)
+    adjSet.get(link.toRef)?.add(link.fromRef)
   }
 
   return rawItems.map((item) => ({
@@ -1472,6 +1551,9 @@ export function buildDuctResizePatches(
   options: { metadataKey?: string; resizeRound?: boolean } = {},
 ): DuctResizePatchBatch {
   const metadataKey = options.metadataKey ?? 'manualD'
+  if (!metadataKey || FORBIDDEN_METADATA_KEYS.has(metadataKey)) {
+    throw new DuctNetworkSizingError('invalid-section', metadataKey || '(empty)', `Invalid metadataKey: ${metadataKey}.`)
+  }
   const resizeRound = options.resizeRound ?? true
   const patches: DuctResizePatch[] = []
   const skipped: Array<{ nodeId: string; reason: 'shape-not-resized' | 'diameter-out-of-host-range'; message: string }> = []
@@ -1483,6 +1565,7 @@ export function buildDuctResizePatches(
 
     const isRound = node.shape === 'round'
     const standard = seg.recommended.standardDiameterIn
+    const hostRange = node.type === 'hvac:duct-run' ? PLUGIN_HOST_ROUND_DIAMETER_RANGE_IN : NATIVE_HOST_ROUND_DIAMETER_RANGE_IN
     let patchedDiameter: number | null = null
     let outOfHostRange = false
 
@@ -1493,14 +1576,14 @@ export function buildDuctResizePatches(
         message: `${node.id} is ${node.shape ?? 'non-round'}; graded by circular equivalent and recorded in metadata without altering width/height.`,
       })
     } else if (resizeRound && node.diameter !== standard) {
-      if (standard >= HOST_ROUND_DIAMETER_RANGE_IN.min && standard <= HOST_ROUND_DIAMETER_RANGE_IN.max) {
+      if (standard >= hostRange.min && standard <= hostRange.max) {
         patchedDiameter = standard
       } else {
         outOfHostRange = true
         skipped.push({
           nodeId: node.id,
           reason: 'diameter-out-of-host-range',
-          message: `${node.id} requires ${standard} in round, outside Pascal's ${HOST_ROUND_DIAMETER_RANGE_IN.min}-${HOST_ROUND_DIAMETER_RANGE_IN.max} in range.`,
+          message: `${node.id} requires ${standard} in round, outside ${node.type}'s ${hostRange.min}-${hostRange.max} in range.`,
         })
       }
     }
@@ -1541,7 +1624,9 @@ export function buildDuctResizePatches(
       terminalItemIds: [...seg.terminalItemIds],
     }
 
-    const existingMeta = (node.metadata && typeof node.metadata === 'object' ? node.metadata : {}) as Record<string, unknown>
+    const existingMeta = (
+      node.metadata && typeof node.metadata === 'object' && !Array.isArray(node.metadata) ? node.metadata : {}
+    ) as Record<string, unknown>
     if (patchedDiameter !== null || !sameJsonValue(existingMeta[metadataKey], sizingRecord)) {
       const data: DuctResizePatch['data'] = {
         metadata: { ...existingMeta, [metadataKey]: sizingRecord },

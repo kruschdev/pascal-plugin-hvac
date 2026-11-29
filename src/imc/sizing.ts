@@ -678,7 +678,7 @@ export type EnvelopeAssemblyClass =
   | 'door-glass'
 
 export type EnvelopeAssemblyDefaults = {
-  /** ASHRAE 90.1-2019 prescriptive maximum U-factor, BTU/(h*ft^2*degF) (or perimeter F-factor equivalent for slabs). */
+  /** ASHRAE 90.1-2019 prescriptive maximum U-factor, BTU/(h*ft^2*degF) (`0` for slab-on-grade; use `fFactorBtuHrFtF`). */
   uValueBtuHrFt2F: number
   /** ASHRAE 90.1-2019 Table 5.5 perimeter F-factor, BTU/(h*ft*degF), for slab-on-grade assemblies. */
   fFactorBtuHrFtF?: number
