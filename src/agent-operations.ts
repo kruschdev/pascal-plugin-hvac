@@ -670,7 +670,7 @@ export const hvacAgentOperations = {
         to: input.to,
         plenumY,
         ductHalfSpanM: halfSpan,
-        allowDiagonalBranch: !isTrunk && system !== 'refrigerant-lineset',
+        allowDiagonalBranch: false,
         obstacles,
       })
       path = r.path

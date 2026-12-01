@@ -627,11 +627,25 @@ function findClearSpotForRiser(params: {
     ).length
     const floorClear = minClearanceToObstaclesXZ(cx, cz, floorObstacles)
     const distPen = Math.hypot(cx - baseX, cz - baseZ) * 4
-    const ridgePen =
-      roofConstraint && roofConstraint.roof.hasRoofAbove
-        ? Math.abs((roofConstraint.roof.ridgeAlongX ? cz : cx) - roofConstraint.roof.center) *
-          (roofConstraint.preferRidgeWeight ?? 22)
-        : 0
+    const ridgePen = (() => {
+      if (!roofConstraint || !roofConstraint.roof.hasRoofAbove) return 0
+      const r = roofConstraint.roof
+      const cX = r.ridgeAlongX ? cx : r.center
+      const cZ = r.ridgeAlongX ? r.center : cz
+      // On twin-gable / multi-ridge roofs where the geometric centerline is a low valley,
+      // reward local attic headroom instead of pulling trunks back toward the valley.
+      if (r.roofYAt(cX, cZ) < roofConstraint.requiredTopY) {
+        const localRoofY = minRoofYOverFootprint(
+          r,
+          cx,
+          cz,
+          roofConstraint.footprintHalfW ?? 0,
+          roofConstraint.footprintHalfD ?? 0,
+        )
+        return -Math.min(1.5, Math.max(0, localRoofY - roofConstraint.requiredTopY)) * 12
+      }
+      return Math.abs((r.ridgeAlongX ? cz : cx) - r.center) * (roofConstraint.preferRidgeWeight ?? 22)
+    })()
     const score =
       (riserClashes === 0 ? 1000 : -riserClashes * 220) +
       (floorClear >= minFloorClearanceM ? 100 : floorClear * 80) +
@@ -1869,14 +1883,27 @@ export function planHvacAutoPopulate(
   const overheadRoof = roofEnvelope.hasRoofAbove && systemType !== 'rooftop-package' ? roofEnvelope : undefined
   const ridgeCenterX = roofEnvelope.ridgeAlongX ? bounds.cx : roofEnvelope.center
   const ridgeCenterZ = roofEnvelope.ridgeAlongX ? roofEnvelope.center : bounds.cz
-  const ridgePeakY = roofEnvelope.roofYAt(ridgeCenterX, ridgeCenterZ)
+  // Sample a footprint-contained 5x5 grid across bounds so twin-gable / L / U roofs find true attic peak headroom
+  // instead of collapsing onto a low center valley cricket.
+  let ridgePeakY = roofEnvelope.roofYAt(ridgeCenterX, ridgeCenterZ)
+  if (roofEnvelope.hasRoofAbove && !roofEnvelope.isFlatRoof) {
+    for (const fx of [0.18, 0.34, 0.5, 0.66, 0.82]) {
+      const sx = round2(bounds.minX + (bounds.maxX - bounds.minX) * fx)
+      for (const fz of [0.18, 0.34, 0.5, 0.66, 0.82]) {
+        const sz = round2(bounds.minZ + (bounds.maxZ - bounds.minZ) * fz)
+        if (footprintContains && !footprintContains(sx, sz)) continue
+        const ry = roofEnvelope.roofYAt(sx, sz)
+        if (ry > ridgePeakY) ridgePeakY = ry
+      }
+    }
+  }
 
   const wallMinX = bounds.maxX - bounds.minX > 0.65 ? round2(bounds.minX + 0.3) : round2(bounds.cx)
   const wallMaxX = bounds.maxX - bounds.minX > 0.65 ? round2(bounds.maxX - 0.3) : round2(bounds.cx)
   const wallMinZ = bounds.maxZ - bounds.minZ > 0.65 ? round2(bounds.minZ + 0.3) : round2(bounds.cz)
   const wallMaxZ = bounds.maxZ - bounds.minZ > 0.65 ? round2(bounds.maxZ - 0.3) : round2(bounds.cz)
 
-  const maxPlenumYFor = (halfV: number): number | undefined => {
+  const maxPlenumYFor = (halfV: number, zonePeakY?: number): number | undefined => {
     if (systemType === 'rooftop-package') {
       return round2(levelH - Math.max(0.14, halfV + 0.06))
     }
@@ -1888,7 +1915,8 @@ export function planHvacAutoPopulate(
     }
     if (atticRoof) {
       const soffitCap = round2(levelH - Math.max(0.08, halfV + 0.04))
-      return round2(Math.max(soffitCap, ridgePeakY - halfV - 0.1))
+      const peakY = zonePeakY !== undefined && Number.isFinite(zonePeakY) ? zonePeakY : ridgePeakY
+      return round2(Math.max(soffitCap, peakY - halfV - 0.1))
     }
     return undefined
   }
@@ -2236,7 +2264,7 @@ export function planHvacAutoPopulate(
         if (targetTrunks.length > 0) {
           let bestDist = Infinity
           for (const tr of targetTrunks) {
-            const pt = nearestPointOnTrunk3D(tr.path, item.position[0], item.position[2])
+            const pt = nearestPointOnSpine(tr.path, item.position[0], item.position[2], syncPlenumY, footprintContains)
             const d = Math.hypot(pt[0] - item.position[0], pt[2] - item.position[2])
             if (d < bestDist) {
               bestDist = d
@@ -2661,10 +2689,19 @@ export function planHvacAutoPopulate(
     // On tall non-attic ceilings (e.g. 9'-10" / >= 2.85m 1st floor below a 2nd story), keep ceiling soffit
     // trunks tucked tight above 8'-0" interior door headers (~2.62m) rather than hanging at head height.
     const flatSoffitMarginM = levelH >= 2.6 ? 0.16 : 0.08
-    const nonAtticSoffitSupY =
-      hasOverheadSlabPlumbing && levelH < 2.85
-        ? round2(Math.max(2.35, levelH - 0.54))
-        : round2(levelH - Math.max(0.22, supplyHalfV + flatSoffitMarginM))
+    const soffitCandY = round2(levelH - Math.max(0.22, supplyHalfV + flatSoffitMarginM))
+    // Drop below overhead slab plumbing only when plumbing actually occupies this soffit elevation band
+    const overheadPlumbingInSoffitBand =
+      hasOverheadSlabPlumbing &&
+      obstacles.some(
+        (o) =>
+          o.category === 'plumbing' &&
+          o.box.maxY >= soffitCandY - supplyHalfV &&
+          o.box.minY <= soffitCandY + supplyHalfV,
+      )
+    const nonAtticSoffitSupY = overheadPlumbingInSoffitBand
+      ? round2(Math.max(2.35, levelH - 0.54))
+      : soffitCandY
     let plenumY = zUseTrueAtticPlenum
       ? round2(levelH + ceilingJoistClearM + supplyHalfV + 0.04)
       : zSys === 'rooftop-package'
@@ -2672,17 +2709,20 @@ export function planHvacAutoPopulate(
         : plenumLocation === 'conditioned-soffit' || plenumLocation === 'attic'
           ? nonAtticSoffitSupY
           : round2(Math.min(-0.26, maxPlenumYFor(supplyHalfV) ?? -0.26))
+    const isSoffitNonAttic = plenumLocation === 'conditioned-soffit' || plenumLocation === 'attic'
     let retPlenumY = zUseTrueAtticPlenum
       ? round2(Math.max(plenumY + 0.24, levelH + ceilingJoistClearM + retHalfV + 0.08))
       : zSys === 'rooftop-package'
         ? round2(Math.min(plenumY - 0.16, levelH - Math.max(0.34, retHalfV + 0.14)))
-        : levelH >= 2.85
+        : isSoffitNonAttic && levelH >= 2.85
           ? round2(Math.min(plenumY - 0.03, levelH - retHalfV - flatSoffitMarginM))
           : round2(Math.min(plenumY - 0.24, levelH - retHalfV - flatSoffitMarginM - 0.04))
 
+    let zBestSupRoofY: number | undefined
+    let zBestRetRoofY: number | undefined
     if (atticRoof) {
-      // Sample a 2D grid across this zone's footprint (including off-center wings on twin-gable / L / U roofs
-      // where the geometric centerline may be a low valley cricket) so attic trunks find true ridge headroom.
+      // Sample a footprint-contained symmetric 5x5 grid across this zone (including off-center wings on
+      // twin-gable / L / U roofs where the geometric centerline may be a low valley cricket).
       const zRidgeX = atticRoof.ridgeAlongX
         ? clampToSpan(zBounds.cx, zBounds.minX, zBounds.maxX)
         : clampToSpan(roofEnvelope.center, zBounds.minX, zBounds.maxX)
@@ -2693,14 +2733,17 @@ export function planHvacAutoPopulate(
       let bestRetRoofY = minRoofYOverFootprint(atticRoof, zRidgeX, zRidgeZ, retHalfX, retHalfX)
       for (const fx of [0.18, 0.34, 0.5, 0.66, 0.82]) {
         const sx = round2(zBounds.minX + (zBounds.maxX - zBounds.minX) * fx)
-        for (const fz of [0.2, 0.5, 0.8]) {
+        for (const fz of [0.18, 0.34, 0.5, 0.66, 0.82]) {
           const sz = round2(zBounds.minZ + (zBounds.maxZ - zBounds.minZ) * fz)
+          if (footprintContains && !footprintContains(sx, sz)) continue
           const sy = minRoofYOverFootprint(atticRoof, sx, sz, supplyHalfX, supplyHalfX)
           const ry = minRoofYOverFootprint(atticRoof, sx, sz, retHalfX, retHalfX)
           if (sy > bestSupRoofY) bestSupRoofY = sy
           if (ry > bestRetRoofY) bestRetRoofY = ry
         }
       }
+      zBestSupRoofY = bestSupRoofY
+      zBestRetRoofY = bestRetRoofY
       const ridgeSupCap = round2(bestSupRoofY - supplyHalfV - 0.14)
       const ridgeRetCap = round2(bestRetRoofY - retHalfV - 0.14)
       if (ridgeSupCap <= levelH + 0.05) {
@@ -4319,7 +4362,7 @@ export function planHvacAutoPopulate(
         conditionedRooms[0] ?? { room: zRooms[0] ?? rooms[0]!, loadRow: { designCfm: zLoad.designTotalCfm } },
       )
 
-      const supplyMaxY = maxPlenumYFor(supplyHalfV)
+      const supplyMaxY = maxPlenumYFor(supplyHalfV, zBestSupRoofY)
       const rawTrunkX = clampToSpan(furthestRoom.room.centroid[0], zIndoorBounds.minX, zIndoorBounds.maxX)
       const rawTrunkZ = clampToSpan(furthestRoom.room.centroid[1], zIndoorBounds.minZ, zIndoorBounds.maxZ)
       let trunkBaseX = rawTrunkX
@@ -4360,7 +4403,13 @@ export function planHvacAutoPopulate(
         floorObstacles: plenumLocation === 'attic' ? atticLevelObstacles : zObstacles,
         roofConstraint:
           atticRoof && plenumY > levelH + 0.05
-            ? { roof: atticRoof, requiredTopY: plenumY + supplyHalfV + 0.1, preferRidgeWeight: 20 }
+            ? {
+                roof: atticRoof,
+                requiredTopY: plenumY + supplyHalfV + 0.1,
+                preferRidgeWeight: 20,
+                footprintHalfW: supplyHalfX,
+                footprintHalfD: supplyHalfX,
+              }
             : undefined,
       })
       const [trunkEndX, trunkEndZ] =
@@ -4440,9 +4489,11 @@ export function planHvacAutoPopulate(
 
       // Mid-building AHU T-trunk spine: when a building's long axis extends >= 10m and conditioned
       // rooms sit far (>= 4.5m) on the opposite side of the air handler from the primary trunk leg,
-      // route an orthogonal secondary supply trunk leg along the long axis so branches stay short
-      // and never sprawl across multiple rooms or open foyers.
+      // route an orthogonal secondary supply trunk leg directly from the supply plenum along the long
+      // axis so both legs grade as Manual D main trunks and branches stay short and orthogonal.
       const supplyTrunks: Array<{ id: string; path: Vec3[] }> = [{ id: supplyTrunkId, path: trunkRoute.path }]
+      let oppTrunkIdx = -1
+      let oppTrunkId: string | null = null
       const zSpanX = zBounds.maxX - zBounds.minX
       const zSpanZ = zBounds.maxZ - zBounds.minZ
       if (Math.max(zSpanX, zSpanZ) >= 10 && conditionedRooms.length >= 3) {
@@ -4457,7 +4508,11 @@ export function planHvacAutoPopulate(
           if (entry.room.category === 'garage') continue
           const rLong = longAxisIsZ ? entry.room.centroid[1] : entry.room.centroid[0]
           const delta = rLong - ahuLong
-          const isOppositeSide = Math.abs(primaryDir) >= 1.0 ? delta * primaryDir < -1.0 : Math.abs(delta) >= 3.5
+          // Linear-meter opposite-wing check (avoids quadratic m^2 drift when |primaryDir| is large)
+          const isOppositeSide =
+            Math.abs(primaryDir) >= 1.0
+              ? Math.sign(delta) !== Math.sign(primaryDir) && Math.abs(delta) >= 1.0
+              : Math.abs(delta) >= 3.5
           if (!isOppositeSide) continue
           oppWingCfm += entry.loadRow.designCfm
           const snap = nearestPointOnSpine(trunkRoute.path, entry.room.centroid[0], entry.room.centroid[1], plenumY, footprintContains)
@@ -4481,14 +4536,38 @@ export function planHvacAutoPopulate(
           const oppHalfX = Math.max(0.1, (oppTrunkSize.widthIn * 0.0254) / 2)
           const oppHalfV = Math.max(0.05, (oppTrunkSize.heightIn * 0.0254) / 2)
           const oppClashSpan = { horizontal: oppHalfX, vertical: oppHalfV }
-          const oppMaxY = maxPlenumYFor(oppHalfV)
+          const oppMaxY = maxPlenumYFor(oppHalfV, zBestSupRoofY)
           const oppRawX = clampToSpan(oppEntry.room.centroid[0], zIndoorBounds.minX, zIndoorBounds.maxX)
           const oppRawZ = clampToSpan(oppEntry.room.centroid[1], zIndoorBounds.minZ, zIndoorBounds.maxZ)
-          const oppTapPt = nearestPointOnSpine(trunkRoute.path, oppRawX, oppRawZ, plenumY, footprintContains)
           const oppTrunkY = oppMaxY !== undefined ? Math.min(plenumY, oppMaxY) : plenumY
+          const oppEndRes = findClearSpotForRiser({
+            baseX: oppRawX,
+            baseZ: oppRawZ,
+            y0: oppTrunkY,
+            y1: oppTrunkY,
+            clashSpan: oppClashSpan,
+            obstacles: zObstacles,
+            bounds: zBounds,
+            minFloorClearanceM: Math.max(0.45, oppHalfX + 0.12),
+            floorObstacles: plenumLocation === 'attic' ? atticLevelObstacles : zObstacles,
+            roofConstraint:
+              atticRoof && oppTrunkY > levelH + 0.05
+                ? {
+                    roof: atticRoof,
+                    requiredTopY: oppTrunkY + oppHalfV + 0.1,
+                    preferRidgeWeight: 20,
+                    footprintHalfW: oppHalfX,
+                    footprintHalfD: oppHalfX,
+                  }
+                : undefined,
+          })
+          const [oppEndX, oppEndZ] =
+            footprintContains && !footprintContains(oppEndRes.spot[0], oppEndRes.spot[1])
+              ? [oppRawX, oppRawZ]
+              : oppEndRes.spot
           const oppRoute = routeHvacDuctRun({
-            from: oppTapPt,
-            to: [oppRawX, oppTrunkY, oppRawZ],
+            from: supplyPlenumPos,
+            to: [oppEndX, oppTrunkY, oppEndZ],
             plenumY: oppTrunkY,
             maxPlenumY: oppMaxY,
             ductHalfSpanM: oppClashSpan,
@@ -4502,7 +4581,8 @@ export function planHvacAutoPopulate(
             plenumLocation,
           })
           if (oppRoute.clashes.length === 0 && oppRoute.path.length >= 2) {
-            const oppTrunkId = nextDuctId()
+            oppTrunkId = nextDuctId()
+            oppTrunkIdx = ductRuns.length
             ductRuns.push({
               id: oppTrunkId,
               name: `${zPrefix}${oppTrunkSize.widthIn}"x${oppTrunkSize.heightIn}" Secondary Supply Trunk (${oppCfm} CFM)`,
@@ -4517,7 +4597,7 @@ export function planHvacAutoPopulate(
               velocityFpm: oppTrunkSize.velocityFpm,
               frictionRateInWgPer100Ft: oppTrunkSize.frictionRateInWgPer100Ft,
               insulationR: effectiveDuctR(oppRoute.path),
-              sourceNodeId: supplyTrunkId,
+              sourceNodeId: supplyPlenumId,
               showFramingClearances: true,
             })
             supplyTrunks.push({ id: oppTrunkId, path: oppRoute.path })
@@ -4557,7 +4637,7 @@ export function planHvacAutoPopulate(
           occupancy,
         })
         const branchHalfSpan = Math.max(0.08, (branchSized.diameterIn * 0.0254) / 2)
-        const branchMaxY = maxPlenumYFor(branchHalfSpan)
+        const branchMaxY = maxPlenumYFor(branchHalfSpan, zBestSupRoofY)
 
         const branchEndY =
           !zUseTrueAtticPlenum && supplyTermKind === 'supply-ceiling-diffuser'
@@ -4741,6 +4821,52 @@ export function planHvacAutoPopulate(
         }
       }
 
+      // Reconcile secondary supply trunk CFM/dimensions to actual tapped branches (or prune if unused)
+      if (oppTrunkId && oppTrunkIdx >= 0 && ductRuns[oppTrunkIdx]?.id === oppTrunkId) {
+        const tappedBranches = ductRuns.slice(ductStartIdx).filter((d) => d.sourceNodeId === oppTrunkId)
+        if (tappedBranches.length === 0) {
+          ductRuns.splice(oppTrunkIdx, 1)
+        } else {
+          const actualOppCfm = Math.max(
+            100,
+            Math.round(tappedBranches.reduce((sum, b) => sum + b.airflowCfm, 0)),
+          )
+          const recSize = sizeDuctForCfm({
+            cfm: actualOppCfm,
+            shape: 'rectangular',
+            material: 'galvanized-sheet',
+            isTrunk: true,
+            isReturn: false,
+            occupancy,
+            maxHeightIn: occupancy === 'commercial' ? 12 : 8,
+          })
+          const oppRun = ductRuns[oppTrunkIdx]!
+          ductRuns[oppTrunkIdx] = {
+            ...oppRun,
+            name: `${zPrefix}${recSize.widthIn}"x${recSize.heightIn}" Secondary Supply Trunk (${actualOppCfm} CFM)`,
+            width: recSize.widthIn,
+            height: recSize.heightIn,
+            diameter: recSize.diameterIn,
+            airflowCfm: actualOppCfm,
+            velocityFpm: recSize.velocityFpm,
+            frictionRateInWgPer100Ft: recSize.frictionRateInWgPer100Ft,
+          }
+        }
+      }
+
+      // Reserve this zone's supply trunks & branches on occupancy and append them as return-routing
+      // obstacles so tight soffit return trunks never collide with same-zone supply runs (`HVC-B4`/`HVC-C1`).
+      const zoneSupplyDucts = ductRuns
+        .slice(ductStartIdx)
+        .filter((d) => d.system === 'supply-trunk' || d.system === 'supply-branch')
+      if (zoneSupplyDucts.length > 0) {
+        reservePlannedSpecsOnOccupancy(levelOccupancy, [], [], zoneSupplyDucts)
+      }
+      const retRoutingObstacles: HvacObstacle[] =
+        !zUseTrueAtticPlenum && zoneSupplyDucts.length > 0
+          ? [...zObstacles, ...plannedSpecsToObstacles([], [], zoneSupplyDucts)]
+          : zObstacles
+
       // Central Return Grille + Return Trunk back to Return Plenum (IMC 601 / IMC 601.5 / IRC M1602.2)
       const eligibleReturnRooms = zRooms
         .filter(
@@ -4804,7 +4930,7 @@ export function planHvacAutoPopulate(
           ? round2(levelH - 0.04)
           : round2(Math.min(levelH - 0.35, 2.2))
       const retMinClear = Math.max(0.42, retClashSpan.horizontal + 0.08)
-      const retMaxY = maxPlenumYFor(retHalfV)
+      const retMaxY = maxPlenumYFor(retHalfV, zBestRetRoofY)
       const retCeilingObstacles =
         plenumLocation === 'attic'
           ? zObstacles.filter((o) => o.box.maxY >= retGrilleY - retClashSpan.vertical - 0.05)
@@ -4853,7 +4979,7 @@ export function planHvacAutoPopulate(
           maxPlenumY: effRetMaxY,
           ductHalfSpanM: retClashSpan,
           allowDiagonalBranch: false,
-          obstacles: zObstacles,
+          obstacles: retRoutingObstacles,
           xzBounds: zIndoorBounds,
           roofEnvelope: atticRoof,
           footprintContains,
@@ -4902,7 +5028,7 @@ export function planHvacAutoPopulate(
           y0: retGrilleY,
           y1: retPlenumY,
           clashSpan: retClashSpan,
-          obstacles: zObstacles,
+          obstacles: retRoutingObstacles,
           bounds: zBounds,
           minFloorClearanceM: retMinClear,
           insidePolygon: candRoom.polygon,
@@ -4938,7 +5064,7 @@ export function planHvacAutoPopulate(
                 y0: retGrilleY,
                 y1: retPlenumY,
                 clashSpan: retClashSpan,
-                obstacles: zObstacles,
+                obstacles: retRoutingObstacles,
                 bounds: zBounds,
                 minFloorClearanceM: retMinClear,
                 insidePolygon: candRoom.polygon,
@@ -4971,7 +5097,7 @@ export function planHvacAutoPopulate(
           maxPlenumY: effRetMaxY,
           ductHalfSpanM: retClashSpan,
           allowDiagonalBranch: false,
-          obstacles: zObstacles,
+          obstacles: retRoutingObstacles,
           xzBounds: zIndoorBounds,
           roofEnvelope: atticRoof,
           footprintContains,
@@ -5024,12 +5150,20 @@ export function planHvacAutoPopulate(
         if (zSys !== 'rooftop-package') {
           const bootEntry: Vec3 = [indoorPos[0], returnPlenumPos[1], indoorPos[2]]
           const lastPt = retPath[retPath.length - 1]
-          if (
-            lastPt &&
-            Math.hypot(bootEntry[0] - lastPt[0], bootEntry[2] - lastPt[2]) > 0.05 &&
-            detectHvacClashes([lastPt, bootEntry], zObstacles, retClashSpan).length === 0
-          ) {
-            retPath.push(bootEntry)
+          if (lastPt && Math.hypot(bootEntry[0] - lastPt[0], bootEntry[2] - lastPt[2]) > 0.05) {
+            const dx = Math.abs(bootEntry[0] - lastPt[0])
+            const dz = Math.abs(bootEntry[2] - lastPt[2])
+            if (dx > 0.02 && dz > 0.02) {
+              const cornerX: Vec3 = [bootEntry[0], lastPt[1], lastPt[2]]
+              const cornerZ: Vec3 = [lastPt[0], lastPt[1], bootEntry[2]]
+              if (detectHvacClashes([lastPt, cornerX, bootEntry], retRoutingObstacles, retClashSpan).length === 0) {
+                retPath.push(cornerX, bootEntry)
+              } else if (detectHvacClashes([lastPt, cornerZ, bootEntry], retRoutingObstacles, retClashSpan).length === 0) {
+                retPath.push(cornerZ, bootEntry)
+              }
+            } else if (detectHvacClashes([lastPt, bootEntry], retRoutingObstacles, retClashSpan).length === 0) {
+              retPath.push(bootEntry)
+            }
           }
         }
         ductRuns.push({
@@ -5124,8 +5258,8 @@ export function planHvacAutoPopulate(
     }
 
     // Feed this zone's generated equipment, plenums, and ducts into obstacles AND Layer 2
-    // TradeOccupancyGrid reservations so the sibling wing & ERV never collide (`INV-MEP-07`)
-    if (zonePlans.length > 1 || includeErv) {
+    // TradeOccupancyGrid reservations so sibling wings, ERVs, and exhausts never collide (`INV-MEP-07`)
+    if (zonePlans.length > 1 || includeErv || includeExhaustFans) {
       const zoneEq = equipment.slice(eqStartIdx)
       const zonePl = plenums.slice(plStartIdx)
       const zoneDucts = ductRuns.slice(ductStartIdx)

@@ -1412,7 +1412,7 @@ export function routeHvacDuctRun(params: {
           : roofEnvelope.roofYAt(pt[0], pt[2])
       const cap = minRoofY - ductHalfV - roofClearMarginM
       if (cap <= roofEnvelope.wallH + 0.05) return Math.min(y, roofSoffitY)
-      return Math.min(y, round2(cap))
+      return Math.min(y, Math.floor((cap - 0.005) * 100) / 100)
     }
 
     const fromSafeY = safeEndY(from)
@@ -1441,6 +1441,84 @@ export function routeHvacDuctRun(params: {
       }
       outPts.push(last)
       return cleanPath(outPts)
+    }
+
+    // Check whether the geometric centerline has attic headroom at y; on twin-gable / multi-ridge roofs
+    // the geometric center can sit in a low valley cricket while off-center wings have full gable headroom.
+    const centerPerpCheckX = alongX ? (from[0] + to[0]) / 2 : roofEnvelope.center
+    const centerPerpCheckZ = alongX ? roofEnvelope.center : (from[2] + to[2]) / 2
+    const centerRoofY =
+      ductHalfH > 0.02
+        ? minRoofYOverFootprint(roofEnvelope, centerPerpCheckX, centerPerpCheckZ, ductHalfH, ductHalfH)
+        : roofEnvelope.roofYAt(centerPerpCheckX, centerPerpCheckZ)
+    const centerIsLowValley = centerRoofY < y + ductHalfV + roofClearMarginM
+
+    const findNearestLocalSafePerp = (pt: Vec3): number | null => {
+      const pMin = alongX ? (xzBounds?.minZ ?? roofEnvelope.bounds.minZ) : (xzBounds?.minX ?? roofEnvelope.bounds.minX)
+      const pMax = alongX ? (xzBounds?.maxZ ?? roofEnvelope.bounds.maxZ) : (xzBounds?.maxX ?? roofEnvelope.bounds.maxX)
+      const ptPerp = alongX ? pt[2] : pt[0]
+      let bestPerp: number | null = null
+      let bestDist = Number.POSITIVE_INFINITY
+      const samples = 24
+      for (let i = 0; i <= samples; i++) {
+        const cand = round2(pMin + ((pMax - pMin) * i) / samples)
+        const sx = alongX ? pt[0] : cand
+        const sz = alongX ? cand : pt[2]
+        const ry =
+          ductHalfH > 0.02
+            ? minRoofYOverFootprint(roofEnvelope, sx, sz, ductHalfH, ductHalfH)
+            : roofEnvelope.roofYAt(sx, sz)
+        if (ry >= y + ductHalfV + roofClearMarginM + 0.01) {
+          const d = Math.abs(cand - ptPerp)
+          if (d < bestDist) {
+            bestDist = d
+            bestPerp = cand
+          }
+        }
+      }
+      return bestPerp
+    }
+
+    if (centerIsLowValley) {
+      const fLocal = findNearestLocalSafePerp(from)
+      const tLocal = findNearestLocalSafePerp(to)
+      if (fLocal !== null && tLocal !== null) {
+        const valleyOut: Vec3[] = [from]
+        if (Math.abs(fromPerp - fLocal) > 0.02) {
+          valleyOut.push([from[0], fromSafeY, from[2]])
+          valleyOut.push(alongX ? [from[0], fromSafeY, fLocal] : [fLocal, fromSafeY, from[2]])
+          valleyOut.push(alongX ? [from[0], y, fLocal] : [fLocal, y, from[2]])
+        } else {
+          valleyOut.push([from[0], y, from[2]])
+        }
+        // Run along the ridge axis inside the starting gable wing at full attic height y,
+        // and only dip to roofSoffitY if crossing the valley to the other gable wing.
+        const midCorner: Vec3 = alongX ? [to[0], y, fLocal] : [fLocal, y, to[2]]
+        valleyOut.push(midCorner)
+        if (Math.abs(tLocal - fLocal) > 0.05) {
+          const crossSeg: Vec3[] = [midCorner, alongX ? [to[0], y, tLocal] : [tLocal, y, to[2]]]
+          if (!pathClearOfRoof(crossSeg, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH)) {
+            valleyOut.push([midCorner[0], roofSoffitY, midCorner[2]])
+            valleyOut.push(alongX ? [to[0], roofSoffitY, tLocal] : [tLocal, roofSoffitY, to[2]])
+          }
+          valleyOut.push(alongX ? [to[0], y, tLocal] : [tLocal, y, to[2]])
+        }
+        if (Math.abs(toPerp - tLocal) > 0.02) {
+          valleyOut.push(alongX ? [to[0], toSafeY, tLocal] : [tLocal, toSafeY, to[2]])
+          valleyOut.push([to[0], toSafeY, to[2]])
+        } else {
+          valleyOut.push([to[0], y, to[2]])
+        }
+        valleyOut.push(to)
+        const valleyStepped = cleanPath(valleyOut)
+        if (
+          withinXzBounds(valleyStepped) &&
+          pathClearOfRoof(valleyStepped, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+          (!footprintContains || !pathCrossesOutdoorVoid(valleyStepped, footprintContains, 0.5))
+        ) {
+          return valleyStepped
+        }
+      }
     }
 
     // If corridor has no width at y, or both ends sit outside the same eave side, route cleanly at soffit/safe height
@@ -1599,6 +1677,9 @@ export function routeHvacDuctRun(params: {
   ): Vec3[] => {
     const pts: Vec3[] = [from]
     if (Math.hypot(sx - from[0], sz - from[2]) > 0.02) {
+      if (!allowDiagonalBranch && Math.abs(sx - from[0]) > 0.02 && Math.abs(sz - from[2]) > 0.02) {
+        pts.push([sx, from[1], from[2]])
+      }
       pts.push([sx, from[1], sz])
     }
     pts.push([sx, y, sz])
@@ -1610,6 +1691,9 @@ export function routeHvacDuctRun(params: {
     pts.push([ex, y, ez])
     if (Math.hypot(ex - to[0], ez - to[2]) > 0.02) {
       pts.push([ex, to[1], ez])
+      if (!allowDiagonalBranch && Math.abs(ex - to[0]) > 0.02 && Math.abs(ez - to[2]) > 0.02) {
+        pts.push([ex, to[1], to[2]])
+      }
     }
     pts.push(to)
     return stepUnderRoof(cleanPath(pts), y)
@@ -1769,115 +1853,116 @@ export function routeHvacDuctRun(params: {
       }
     }
 
-    const candidates: Vec3[][] = isDone()
+    // Lazy candidate thunks avoid eagerly building & roof-checking ~65 paths when an early candidate succeeds
+    const candidateBuilders: Array<() => Vec3[]> = isDone()
       ? []
       : [
-          buildCand('z', 0, 0),
-          buildCand('x', 0, 0),
-      // 1. Upward elevation hops & ceiling-level horizontal orthogonal detours BEFORE ever dropping headroom
-      ...(allowDiagonalBranch ? [buildCand('diag', 0, 0.35)] : []),
-      buildCand('x', 0, 0.35),
-      buildCand('z', 0, 0.35),
-      ...(allowDiagonalBranch ? [buildCand('diag', 0, 0.55)] : []),
-      buildCand('x', 0, 0.55),
-      buildCand('z', 0, 0.55),
-      buildCand('x', 0, 0.85),
-      buildCand('z', 0, 0.85),
-      buildCand('x', 0, 1.15),
-      buildCand('z', 0, 1.15),
-      buildCand('x', 0, 0.28),
-      buildCand('z', 0, 0.28),
-      buildCand('ux', 0.65, 0),
-      buildCand('ux', -0.65, 0),
-      buildCand('uz', 0.65, 0),
-      buildCand('uz', -0.65, 0),
-      buildCand('ux', 1.1, 0),
-      buildCand('ux', -1.1, 0),
-      buildCand('uz', 1.1, 0),
-      buildCand('uz', -1.1, 0),
-      buildCand('ux', 1.6, 0),
-      buildCand('ux', -1.6, 0),
-      buildCand('uz', 1.6, 0),
-      buildCand('uz', -1.6, 0),
-      buildCand('ux', 0.65, 0.35),
-      buildCand('ux', -0.65, 0.35),
-      buildCand('uz', 0.65, 0.35),
-      buildCand('uz', -0.65, 0.35),
-      // 2. Downward headroom drops only if ceiling-level horizontal detours cannot clear
-      buildCand('x', 0, -0.18),
-      buildCand('z', 0, -0.18),
-      buildCand('x', 0, -0.32),
-      buildCand('z', 0, -0.32),
+          () => buildCand('z', 0, 0),
+          () => buildCand('x', 0, 0),
+          // 1. Upward elevation hops & ceiling-level horizontal orthogonal detours BEFORE ever dropping headroom
+          ...(allowDiagonalBranch ? [() => buildCand('diag', 0, 0.35)] : []),
+          () => buildCand('x', 0, 0.35),
+          () => buildCand('z', 0, 0.35),
+          ...(allowDiagonalBranch ? [() => buildCand('diag', 0, 0.55)] : []),
+          () => buildCand('x', 0, 0.55),
+          () => buildCand('z', 0, 0.55),
+          () => buildCand('x', 0, 0.85),
+          () => buildCand('z', 0, 0.85),
+          () => buildCand('x', 0, 1.15),
+          () => buildCand('z', 0, 1.15),
+          () => buildCand('x', 0, 0.28),
+          () => buildCand('z', 0, 0.28),
+          () => buildCand('ux', 0.65, 0),
+          () => buildCand('ux', -0.65, 0),
+          () => buildCand('uz', 0.65, 0),
+          () => buildCand('uz', -0.65, 0),
+          () => buildCand('ux', 1.1, 0),
+          () => buildCand('ux', -1.1, 0),
+          () => buildCand('uz', 1.1, 0),
+          () => buildCand('uz', -1.1, 0),
+          () => buildCand('ux', 1.6, 0),
+          () => buildCand('ux', -1.6, 0),
+          () => buildCand('uz', 1.6, 0),
+          () => buildCand('uz', -1.6, 0),
+          () => buildCand('ux', 0.65, 0.35),
+          () => buildCand('ux', -0.65, 0.35),
+          () => buildCand('uz', 0.65, 0.35),
+          () => buildCand('uz', -0.65, 0.35),
+          // 2. Downward headroom drops only if ceiling-level horizontal detours cannot clear
+          () => buildCand('x', 0, -0.18),
+          () => buildCand('z', 0, -0.18),
+          () => buildCand('x', 0, -0.32),
+          () => buildCand('z', 0, -0.32),
           ...(hasPitchedRoof
             ? [
-                buildCandAtY(allowDiagonalBranch ? 'diag' : 'x', 0, roofSoffitY),
-                buildCandAtY('z', 0, roofSoffitY),
-                buildCandAtY('x', 0, roofSoffitY),
-                buildCandAtY('ux', 0.65, roofSoffitY),
-                buildCandAtY('ux', -0.65, roofSoffitY),
-                buildCandAtY('uz', 0.65, roofSoffitY),
-                buildCandAtY('uz', -0.65, roofSoffitY),
-                buildCandAtY('ux', 1.1, roofSoffitY),
-                buildCandAtY('ux', -1.1, roofSoffitY),
-                buildCandAtY('uz', 1.1, roofSoffitY),
-                buildCandAtY('uz', -1.1, roofSoffitY),
-                buildCandAtY('x', 0, roofSoffitY - 0.16),
-                buildCandAtY('z', 0, roofSoffitY - 0.16),
-                buildCandAtY('x', 0, roofSoffitY - 0.32),
-                buildCandAtY('z', 0, roofSoffitY - 0.32),
+                ...(allowDiagonalBranch ? [() => buildCandAtY('diag', 0, roofSoffitY)] : []),
+                () => buildCandAtY('z', 0, roofSoffitY),
+                () => buildCandAtY('x', 0, roofSoffitY),
+                () => buildCandAtY('ux', 0.65, roofSoffitY),
+                () => buildCandAtY('ux', -0.65, roofSoffitY),
+                () => buildCandAtY('uz', 0.65, roofSoffitY),
+                () => buildCandAtY('uz', -0.65, roofSoffitY),
+                () => buildCandAtY('ux', 1.1, roofSoffitY),
+                () => buildCandAtY('ux', -1.1, roofSoffitY),
+                () => buildCandAtY('uz', 1.1, roofSoffitY),
+                () => buildCandAtY('uz', -1.1, roofSoffitY),
+                () => buildCandAtY('x', 0, roofSoffitY - 0.16),
+                () => buildCandAtY('z', 0, roofSoffitY - 0.16),
+                () => buildCandAtY('x', 0, roofSoffitY - 0.32),
+                () => buildCandAtY('z', 0, roofSoffitY - 0.32),
               ]
             : []),
-      ...(allowDiagonalBranch
-        ? [
-            buildCand('x', 0.65, 0),
-            buildCand('x', -0.65, 0),
-            buildCand('z', 0.65, 0),
-            buildCand('z', -0.65, 0),
-          ]
-        : []),
-      buildCand('ux', 0.85, -0.25),
-      buildCand('ux', -0.85, -0.25),
-      buildCand('uz', 0.85, -0.25),
-      buildCand('uz', -0.85, -0.25),
-      buildCand('ux', 1.6, 0.35),
-      buildCand('ux', -1.6, 0.35),
-      buildCand('uz', 1.6, 0.35),
-      buildCand('uz', -1.6, 0.35),
-      buildCand('ux', 2.4, 0.55),
-      buildCand('ux', -2.4, 0.55),
-      buildCand('uz', 2.4, 0.55),
-      buildCand('uz', -2.4, 0.55),
-      buildCand('ux', 3.5, 0.55),
-      buildCand('ux', -3.5, 0.55),
-      buildCand('uz', 3.5, 0.55),
-      buildCand('uz', -3.5, 0.55),
-      buildCand('ux', 2.2, -0.25),
-      buildCand('ux', -2.2, -0.25),
-      buildCand('uz', 2.2, -0.25),
-      buildCand('uz', -2.2, -0.25),
-      buildCand('x', 0, -0.44),
-      buildCand('z', 0, -0.44),
-      buildCand('ux', 1.2, -0.44),
-      buildCand('ux', -1.2, -0.44),
-      buildCand('uz', 1.2, -0.44),
-      buildCand('uz', -1.2, -0.44),
-      buildCand('ux', 2.2, -0.44),
-      buildCand('ux', -2.2, -0.44),
-      buildCand('uz', 2.2, -0.44),
-      buildCand('uz', -2.2, -0.44),
-      ...(allowDiagonalBranch
-        ? [
-            buildCand('diag', 0.85, 0),
-            buildCand('diag', -0.85, 0),
-            buildCand('diag', 0.85, 0.35),
-            buildCand('diag', -0.85, 0.35),
-            buildCand('diag', 1.4, 0.55),
-            buildCand('diag', -1.4, 0.55),
-          ]
-        : []),
-    ]
-    for (const cand of candidates) {
-      if (tryCandidate(cand)) break
+          ...(allowDiagonalBranch
+            ? [
+                () => buildCand('x', 0.65, 0),
+                () => buildCand('x', -0.65, 0),
+                () => buildCand('z', 0.65, 0),
+                () => buildCand('z', -0.65, 0),
+              ]
+            : []),
+          () => buildCand('ux', 0.85, -0.25),
+          () => buildCand('ux', -0.85, -0.25),
+          () => buildCand('uz', 0.85, -0.25),
+          () => buildCand('uz', -0.85, -0.25),
+          () => buildCand('ux', 1.6, 0.35),
+          () => buildCand('ux', -1.6, 0.35),
+          () => buildCand('uz', 1.6, 0.35),
+          () => buildCand('uz', -1.6, 0.35),
+          () => buildCand('ux', 2.4, 0.55),
+          () => buildCand('ux', -2.4, 0.55),
+          () => buildCand('uz', 2.4, 0.55),
+          () => buildCand('uz', -2.4, 0.55),
+          () => buildCand('ux', 3.5, 0.55),
+          () => buildCand('ux', -3.5, 0.55),
+          () => buildCand('uz', 3.5, 0.55),
+          () => buildCand('uz', -3.5, 0.55),
+          () => buildCand('ux', 2.2, -0.25),
+          () => buildCand('ux', -2.2, -0.25),
+          () => buildCand('uz', 2.2, -0.25),
+          () => buildCand('uz', -2.2, -0.25),
+          () => buildCand('x', 0, -0.44),
+          () => buildCand('z', 0, -0.44),
+          () => buildCand('ux', 1.2, -0.44),
+          () => buildCand('ux', -1.2, -0.44),
+          () => buildCand('uz', 1.2, -0.44),
+          () => buildCand('uz', -1.2, -0.44),
+          () => buildCand('ux', 2.2, -0.44),
+          () => buildCand('ux', -2.2, -0.44),
+          () => buildCand('uz', 2.2, -0.44),
+          () => buildCand('uz', -2.2, -0.44),
+          ...(allowDiagonalBranch
+            ? [
+                () => buildCand('diag', 0.85, 0),
+                () => buildCand('diag', -0.85, 0),
+                () => buildCand('diag', 0.85, 0.35),
+                () => buildCand('diag', -0.85, 0.35),
+                () => buildCand('diag', 1.4, 0.55),
+                () => buildCand('diag', -1.4, 0.55),
+              ]
+            : []),
+        ]
+    for (const makeCand of candidateBuilders) {
+      if (tryCandidate(makeCand())) break
     }
 
     // Obstacle-hugging plenum bypasses (clear exact AABB bounds of blocking headers, vents, or equipment)
@@ -1967,19 +2052,27 @@ export function routeHvacDuctRun(params: {
         [0, 1.4],
         [0, -1.4],
       ]
+      const isSubFloorPlenum =
+        plenumLocation === 'crawlspace' ||
+        plenumLocation === 'basement' ||
+        (maxPlenumY !== undefined && maxPlenumY < 0)
+      const allowStartDogleg = !(isSubFloorPlenum && from[1] + ductHalfV > 0)
+      const allowEndDogleg = !(isSubFloorPlenum && to[1] + ductHalfV > 0)
       const riserYs = dedupYs([plenumY, plenumY + 0.45, plenumY + 0.85, ...(hasPitchedRoof ? [roofSoffitY] : [])])
       const beforeDoglegClashes = bestClashes.length
       const beforeDoglegRoofOk = bestRoofOk
-      // 1. Offset start riser
-      for (const y of riserYs) {
-        for (const [dx, dz] of riserOffsets) {
-          if (tryCandidate(buildDogleg(from[0] + dx, from[2] + dz, to[0], to[2], y, 'x'))) break
-          if (tryCandidate(buildDogleg(from[0] + dx, from[2] + dz, to[0], to[2], y, 'z'))) break
+      // 1. Offset start riser (never emit horizontal above-slab segments for crawlspace/basement plenums)
+      if (allowStartDogleg) {
+        for (const y of riserYs) {
+          for (const [dx, dz] of riserOffsets) {
+            if (tryCandidate(buildDogleg(from[0] + dx, from[2] + dz, to[0], to[2], y, 'x'))) break
+            if (tryCandidate(buildDogleg(from[0] + dx, from[2] + dz, to[0], to[2], y, 'z'))) break
+          }
+          if (isDone()) break
         }
-        if (isDone()) break
       }
       // 2. Offset end riser
-      if (!isDone()) {
+      if (!isDone() && allowEndDogleg) {
         for (const y of riserYs) {
           for (const [dx, dz] of riserOffsets) {
             if (tryCandidate(buildDogleg(from[0], from[2], to[0] + dx, to[2] + dz, y, 'x'))) break
@@ -1991,7 +2084,7 @@ export function routeHvacDuctRun(params: {
       // 3. Offset both start and end risers only if pass 1 or pass 2 made progress (HVA-OPT-01)
       const doglegMadeProgress =
         bestClashes.length < beforeDoglegClashes || (!beforeDoglegRoofOk && bestRoofOk)
-      if (!isDone() && doglegMadeProgress) {
+      if (!isDone() && doglegMadeProgress && allowStartDogleg && allowEndDogleg) {
         const compactRiser: ReadonlyArray<readonly [number, number]> = [
           [0.65, 0],
           [-0.65, 0],

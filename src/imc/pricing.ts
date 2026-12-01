@@ -195,10 +195,12 @@ export function buildHvacBom(
   // 3. Ductwork & Linesets (with 10% waste)
   let totalDuctFt = 0
   let branchCount = 0
+  let supplyTrunkRunCount = 0
   for (const row of schedule.ductSummary) {
     const billedFt = row.totalLengthFt * 1.1
     totalDuctFt += billedFt
     if (row.system === 'supply-branch' || row.system === 'return-branch') branchCount += row.runCount
+    if (row.system === 'supply-trunk') supplyTrunkRunCount += row.runCount
     const p = ductUnitPricing(row.material, row.shape === 'rectangular')
     const qty = Math.max(1, Math.ceil(billedFt / p.unitFt))
     addLine(
@@ -235,7 +237,17 @@ export function buildHvacBom(
 
   // 5. Fittings, Takeoffs, Mastic, Hangers, Pads/Disconnects & Secondary Pans scaled to actual equipment counts
   if (totalDuctFt > 0 || eqCounts.size > 0 || eqRoughInCounts.size > 0) {
-    const takeoffs = Math.max(branchCount, totalDuctFt > 0 ? 2 : 0)
+    const ductedAhuCount =
+      (eqCounts.get('air-handler') ?? 0) +
+      (eqRoughInCounts.get('air-handler') ?? 0) +
+      (eqCounts.get('gas-furnace-80') ?? 0) +
+      (eqRoughInCounts.get('gas-furnace-80') ?? 0) +
+      (eqCounts.get('gas-furnace-96') ?? 0) +
+      (eqRoughInCounts.get('gas-furnace-96') ?? 0) +
+      (eqCounts.get('rooftop-package-unit') ?? 0) +
+      (eqRoughInCounts.get('rooftop-package-unit') ?? 0)
+    const extraTrunkSplits = Math.max(0, supplyTrunkRunCount - Math.max(1, ductedAhuCount))
+    const takeoffs = Math.max(branchCount, totalDuctFt > 0 ? 2 : 0) + extraTrunkSplits
     const hangers = Math.ceil(totalDuctFt / 4)
     const masticGal = totalDuctFt > 0 ? Math.max(1, Math.ceil(totalDuctFt / 50)) : 0
     const outdoorCount =

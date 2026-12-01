@@ -156,6 +156,8 @@ export type ManualDNetworkSegment = ManualDNetworkItemBase & {
   material?: DuctAirMaterial
   /** Optional drawn section to grade against the deterministic recommendation. */
   existing?: ExistingDuctSection
+  /** True when the scene duct node is explicitly authored as a supply-trunk or return-trunk. */
+  isTrunk?: boolean
 }
 
 export type ManualDNetworkNode = ManualDNetworkItemBase & {
@@ -972,7 +974,8 @@ export function sizeManualDDuctNetwork(
     }
 
     const { item, system, cfm, terminalItemIds } = entries[0]!
-    const isMainTrunk = terminalItemIds.size > 1 && touchesEquipmentThroughFittings(elementRef, system)
+    const isMainTrunk =
+      Boolean(item.isTrunk) || (terminalItemIds.size > 1 && touchesEquipmentThroughFittings(elementRef, system))
     const role: DuctNetworkRole = isMainTrunk ? 'main' : terminalItemIds.size === 1 ? 'runout' : 'branch'
     const material = item.material ?? defaultMaterial
 
@@ -1456,6 +1459,7 @@ export function extractSceneDuctNetwork(
         lengthFt: polylineLengthFt(node.path),
         material: airMaterial,
         existing,
+        isTrunk: node.system === 'supply-trunk' || node.system === 'return-trunk',
         connectedItemRefs: [],
       })
       rawItemAirflow.set(node.id, airflowType)
