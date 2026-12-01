@@ -4387,6 +4387,22 @@ export function planHvacAutoPopulate(
             ? round2(Math.min(termY, levelH - branchHalfSpan - flatSoffitMarginM))
             : termY
 
+        // Compute room XZ bounds so multi-diffuser rooms distribute along the longer axis (or 2x2 grid)
+        // instead of always offsetting along X and stacking against narrow walls.
+        let rMinX = Number.POSITIVE_INFINITY
+        let rMaxX = Number.NEGATIVE_INFINITY
+        let rMinZ = Number.POSITIVE_INFINITY
+        let rMaxZ = Number.NEGATIVE_INFINITY
+        for (const [px, pz] of room.polygon) {
+          if (px < rMinX) rMinX = px
+          if (px > rMaxX) rMaxX = px
+          if (pz < rMinZ) rMinZ = pz
+          if (pz > rMaxZ) rMaxZ = pz
+        }
+        const rSpanX = Number.isFinite(rMaxX - rMinX) ? Math.max(0.8, rMaxX - rMinX) : 3.0
+        const rSpanZ = Number.isFinite(rMaxZ - rMinZ) ? Math.max(0.8, rMaxZ - rMinZ) : 3.0
+        const placedInRoomObstacles: typeof zObstacles = []
+
         for (let i = 0; i < regCount; i++) {
           const placed = placedSupplyGrates[i]
           let regPos: Vec3
@@ -4406,14 +4422,34 @@ export function planHvacAutoPopulate(
                 ? [regPos[0], soffitBranchCapY, regPos[2]]
                 : regPos
           } else {
-            const offsetX = regCount === 1 ? 0 : (i - (regCount - 1) / 2) * 1.4
+            let targetX = room.centroid[0]
+            let targetZ = room.centroid[1]
+            if (regCount >= 4 && rSpanX >= 3.2 && rSpanZ >= 3.2) {
+              // 2xN balanced ceiling grid for large open rooms (Great Rooms, Open Living)
+              const cols = 2
+              const rows = Math.ceil(regCount / cols)
+              const col = i % cols
+              const row = Math.floor(i / cols)
+              const stepX = Math.min(2.4, Math.max(1.2, (rSpanX - 1.2) / cols))
+              const stepZ = Math.min(2.6, Math.max(1.2, (rSpanZ - 1.2) / rows))
+              targetX = room.centroid[0] + (col - (cols - 1) / 2) * stepX
+              targetZ = room.centroid[1] + (row - (rows - 1) / 2) * stepZ
+            } else if (regCount > 1) {
+              if (rSpanZ > rSpanX) {
+                const stepZ = Math.min(2.0, Math.max(1.0, (rSpanZ - 1.0) / regCount))
+                targetZ = room.centroid[1] + (i - (regCount - 1) / 2) * stepZ
+              } else {
+                const stepX = Math.min(2.0, Math.max(1.0, (rSpanX - 1.0) / regCount))
+                targetX = room.centroid[0] + (i - (regCount - 1) / 2) * stepX
+              }
+            }
             const regRes = findClearSpotForRiser({
-              baseX: room.centroid[0] + offsetX,
-              baseZ: room.centroid[1],
+              baseX: targetX,
+              baseZ: targetZ,
               y0: Math.min(termY, branchEndY),
               y1: Math.max(termY, plenumY),
               clashSpan: branchHalfSpan,
-              obstacles: zObstacles,
+              obstacles: placedInRoomObstacles.length > 0 ? [...zObstacles, ...placedInRoomObstacles] : zObstacles,
               bounds: zBounds,
               minFloorClearanceM: Math.max(0.32, branchHalfSpan + 0.1),
               insidePolygon: room.polygon,
@@ -4423,6 +4459,20 @@ export function planHvacAutoPopulate(
             regPos = [regX, termY, regZ]
             branchToPos = [regPos[0], branchEndY, regPos[2]]
           }
+          // Register placed diffuser as a spacing obstacle (1.1m min center-to-center) so sibling diffusers never stack
+          placedInRoomObstacles.push({
+            id: `hvac-diffuser-sep-${room.id}-${i}`,
+            label: regName,
+            category: 'plumbing',
+            box: {
+              minX: regPos[0] - 0.55,
+              maxX: regPos[0] + 0.55,
+              minY: Math.min(termY, branchEndY) - 0.1,
+              maxY: Math.max(termY, plenumY) + 0.1,
+              minZ: regPos[2] - 0.55,
+              maxZ: regPos[2] + 0.55,
+            },
+          })
           const termId = nextTermId()
           terminals.push({
             id: termId,
