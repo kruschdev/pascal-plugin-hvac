@@ -8,7 +8,7 @@ import type { AnyNode } from '@pascal-app/core'
 import type { AgentContext, AgentOperations, SceneNodes } from '@pascal-app/core/agent-operations'
 import { refuse } from '@pascal-app/core/agent-tools'
 import { type HvacAuditResult, auditSceneHvac } from './imc/audit'
-import { planHvacAutoPopulate } from './imc/autopopulate'
+import { findExplicitBlueprintHvacNodes, planHvacAutoPopulate } from './imc/autopopulate'
 import {
   type DuctFramingClearance,
   type ElectricalPowerDemand,
@@ -55,9 +55,11 @@ import {
   type HvacEquipmentKind,
   type HvacPlenumKind,
   type HvacSystemType,
+  type HvacSystemTypeInput,
   type HvacTerminalKind,
   type OccupancyType,
   type RefrigerantType,
+  normalizeHvacSystemType,
 } from './imc/tables'
 
 function asRecord(nodes: SceneNodes): Readonly<Record<string, SceneNodeLike>> {
@@ -737,13 +739,14 @@ export const hvacAgentOperations = {
       codeEdition?: CodeEdition
       occupancy?: OccupancyType
       climateZone?: ClimateZone
-      systemType?: HvacSystemType
+      systemType?: HvacSystemTypeInput
       plenumLocation?: DuctPlenumLocation
       refrigerant?: RefrigerantType
       includeErv?: boolean
       includeExhaustFans?: boolean
       clearExisting?: boolean
       syncOnly?: boolean
+      preserveBlueprintLayout?: boolean
     },
     ctx: AgentContext,
   ): {
@@ -764,9 +767,12 @@ export const hvacAgentOperations = {
     if (!levelId) refuse('level_not_found', 'No level found in scene to auto-populate HVAC.')
 
     const syncOnly = input.syncOnly === true
+    const preserveBlueprintLayout = input.preserveBlueprintLayout ?? (input.clearExisting === false)
     const deleteIds: string[] = []
     const baseNodes: Record<string, SceneNodeLike> = { ...asRecord(nodes) }
-    if (!syncOnly && input.clearExisting !== false) {
+    const shouldPreserveExisting =
+      !syncOnly && preserveBlueprintLayout && findExplicitBlueprintHvacNodes(baseNodes, levelId).length > 0
+    if (!syncOnly && input.clearExisting !== false && !shouldPreserveExisting) {
       for (const [id, n] of Object.entries(baseNodes)) {
         if (n.type.startsWith('hvac:') && belongsToLevel(baseNodes, n, levelId)) {
           deleteIds.push(id)
@@ -780,12 +786,13 @@ export const hvacAgentOperations = {
       codeEdition: input.codeEdition,
       occupancy: input.occupancy,
       climateZone: input.climateZone,
-      systemType: input.systemType,
+      systemType: input.systemType ? normalizeHvacSystemType(input.systemType) : undefined,
       plenumLocation: input.plenumLocation,
       refrigerant: input.refrigerant,
       includeErv: input.includeErv,
       includeExhaustFans: input.includeExhaustFans,
       syncOnly,
+      preserveBlueprintLayout,
     })
 
     const created: Array<{ node: AnyNode; parentId: string }> = []
@@ -843,7 +850,7 @@ export const hvacAgentOperations = {
       codeEdition?: CodeEdition
       climateZone?: ClimateZone
       occupancy?: OccupancyType
-      systemType?: HvacSystemType
+      systemType?: HvacSystemTypeInput
     },
   ): {
     result: {
@@ -859,7 +866,7 @@ export const hvacAgentOperations = {
       codeEdition: input.codeEdition ?? 'IMC-2021',
       climateZone: input.climateZone ?? '4A',
       occupancy: input.occupancy ?? 'residential',
-      systemType: input.systemType ?? 'split-heat-pump',
+      systemType: normalizeHvacSystemType(input.systemType),
     })
     return {
       result: {

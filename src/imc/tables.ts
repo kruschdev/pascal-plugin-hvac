@@ -32,6 +32,47 @@ export type HvacSystemType =
   | 'mini-split-multizone'
   | 'rooftop-package'
 
+export const HVAC_SYSTEM_TYPES = [
+  'split-heat-pump',
+  'split-gas-furnace',
+  'mini-split-multizone',
+  'rooftop-package',
+] as const
+
+export const HVAC_SYSTEM_TYPE_INPUT_VALUES = [
+  'split-heat-pump',
+  'split-gas-furnace',
+  'mini-split-multizone',
+  'rooftop-package',
+  'heat-pump-split',
+  'mini-split',
+  'gas-furnace-split',
+] as const
+
+export type HvacSystemTypeInput = (typeof HVAC_SYSTEM_TYPE_INPUT_VALUES)[number]
+
+/**
+ * Normalize canonical and alias HVAC system type strings to a valid `HvacSystemType`,
+ * falling back safely to `'split-heat-pump'` for unrecognized inputs.
+ */
+export function normalizeHvacSystemType(raw?: string): HvacSystemType {
+  switch (raw) {
+    case 'split-heat-pump':
+    case 'heat-pump-split':
+      return 'split-heat-pump'
+    case 'split-gas-furnace':
+    case 'gas-furnace-split':
+      return 'split-gas-furnace'
+    case 'mini-split-multizone':
+    case 'mini-split':
+      return 'mini-split-multizone'
+    case 'rooftop-package':
+      return 'rooftop-package'
+    default:
+      return 'split-heat-pump'
+  }
+}
+
 export type DuctPlenumLocation = 'attic' | 'crawlspace' | 'basement' | 'conditioned-soffit'
 
 export type HvacEquipmentKind =

@@ -93,19 +93,49 @@ import {
   type HvacEquipmentKind,
   type HvacPlenumKind,
   type HvacSystemType,
+  type HvacSystemTypeInput,
   type HvacTerminalKind,
   INCHES_TO_METERS,
   type OccupancyType,
   type RefrigerantType,
+  normalizeHvacSystemType,
   round2,
 } from './tables'
+
+const AUXILIARY_EQUIPMENT_KINDS = new Set(['bath-exhaust-fan', 'range-hood'])
+const AUXILIARY_TERMINAL_KINDS = new Set(['smart-thermostat', 'zone-sensor'])
+
+/**
+ * Returns existing primary blueprint HVAC nodes on `levelId` (`hvac:duct-run`, `hvac:plenum`,
+ * primary conditioning/ventilation `hvac:equipment`, or primary air-delivery `hvac:terminal`).
+ * Standalone auxiliary nodes (`smart-thermostat`, `zone-sensor`, `bath-exhaust-fan`, `range-hood`)
+ * are ignored so they never silently block additive autopopulation on an otherwise unconditioned level.
+ */
+export function findExplicitBlueprintHvacNodes(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  levelId: string | null,
+): SceneNodeLike[] {
+  return Object.values(nodes).filter((n) => {
+    if (!belongsToLevel(nodes, n, levelId)) return false
+    if (n.type === 'hvac:duct-run' || n.type === 'hvac:plenum') return true
+    if (n.type === 'hvac:equipment') {
+      const kind = typeof n.equipmentKind === 'string' ? n.equipmentKind : ''
+      return !AUXILIARY_EQUIPMENT_KINDS.has(kind)
+    }
+    if (n.type === 'hvac:terminal') {
+      const kind = typeof n.terminalKind === 'string' ? n.terminalKind : ''
+      return !AUXILIARY_TERMINAL_KINDS.has(kind)
+    }
+    return false
+  })
+}
 
 export type HvacAutoPopulateOptions = {
   levelId?: string | null
   codeEdition?: CodeEdition
   occupancy?: OccupancyType
   climateZone?: ClimateZone
-  systemType?: HvacSystemType
+  systemType?: HvacSystemTypeInput
   plenumLocation?: DuctPlenumLocation
   refrigerant?: RefrigerantType
   wallR?: number
@@ -115,6 +145,8 @@ export type HvacAutoPopulateOptions = {
   secondaryWingSystem?: 'auto' | 'ducted' | 'mini-split'
   /** Incremental mode: adopt newly placed unlinked furnishing/catalog grates & equipment and route ducts to existing trunks without wiping existing HVAC nodes. */
   syncOnly?: boolean
+  /** Blueprint-respecting guard: when true and explicit HVAC equipment or duct runs already exist on the target level, preserve them untouched instead of generating duplicate autopopulated trunks/equipment on top of blueprint lines. */
+  preserveBlueprintLayout?: boolean
 }
 
 export type WingPartitionZone = {
@@ -1691,7 +1723,7 @@ export function planHvacAutoPopulate(
   const codeEdition: CodeEdition = options.codeEdition ?? 'IMC-2021'
   const occupancy: OccupancyType = options.occupancy ?? 'residential'
   const climateZone: ClimateZone = options.climateZone ?? '4A'
-  const systemType: HvacSystemType = options.systemType ?? 'split-heat-pump'
+  const systemType: HvacSystemType = normalizeHvacSystemType(options.systemType)
   const plenumLocation: DuctPlenumLocation = options.plenumLocation ?? 'attic'
   const refrigerant: RefrigerantType = options.refrigerant ?? 'R-454B'
   const includeErv = options.includeErv ?? true
@@ -1705,6 +1737,86 @@ export function planHvacAutoPopulate(
   const walls = extractWallSegments(nodes, levelId)
   const rawRooms = extractRoomPolygons(nodes, levelId)
   const levelH = resolveLevelHeightM(nodes, levelId)
+  const bounds = sceneBounds(walls, rawRooms)
+
+  // Synthesize a fallback room if scene has walls/bounds without explicit room polygons
+  const rooms =
+    rawRooms.length > 0
+      ? rawRooms
+      : [
+          {
+            id: 'room_default',
+            name: 'Main Conditioned Zone',
+            category: 'living' as const,
+            polygon: [
+              [bounds.minX, bounds.minZ],
+              [bounds.maxX, bounds.minZ],
+              [bounds.maxX, bounds.maxZ],
+              [bounds.minX, bounds.maxZ],
+            ] as const,
+            centroid: [bounds.cx, bounds.cz] as const,
+            areaSqm: Math.max(40, (bounds.maxX - bounds.minX) * (bounds.maxZ - bounds.minZ)),
+            areaSqft: round2(Math.max(40, (bounds.maxX - bounds.minX) * (bounds.maxZ - bounds.minZ)) * 10.7639),
+          },
+        ]
+
+  const load = calculateManualJLoad({
+    rooms: rooms.map((r) => ({
+      id: r.id,
+      name: r.name,
+      category: r.category,
+      areaSqft: r.areaSqft,
+      ceilingHeightFt: round2(levelH * 3.28084),
+    })),
+    climateZone,
+    occupancy,
+    wallR,
+    atticR,
+  })
+
+  const equipmentSpec = sizeHvacEquipment({
+    coolingTons: load.recommendedTons,
+    heatingBtuh: load.totalHeatingBtuh,
+    systemType,
+    refrigerant,
+    climateZone,
+  })
+
+  const bedrooms = Math.max(1, rooms.filter((r) => r.category === 'bedroom').length)
+  const bathrooms = rooms.filter((r) => r.category === 'bathroom').length
+  const hasKitchen = rooms.some((r) => roomHasKitchenZone(r))
+  const ventilation = calculateAshrae622Ventilation({
+    conditionedSqft: Math.max(400, load.conditionedSqft),
+    bedrooms,
+    bathrooms,
+    hasKitchen,
+  })
+
+  // Blueprint-Respecting Guard (before expensive 3D anatomy & occupancy voxel compilation):
+  // when preserveBlueprintLayout is enabled and explicit primary HVAC equipment, plenums,
+  // terminals, or duct runs already exist on this level (e.g. traced from Sheet A2.60 / M1.01),
+  // preserve them untouched instead of generating duplicate autopopulated trunks/equipment.
+  if (options.preserveBlueprintLayout === true && options.syncOnly !== true) {
+    const existingHvacOnLevel = findExplicitBlueprintHvacNodes(nodes, levelId)
+    if (existingHvacOnLevel.length > 0) {
+      return {
+        levelId,
+        codeEdition,
+        climateZone,
+        systemType,
+        plenumLocation,
+        load,
+        ventilation,
+        equipmentSpec,
+        equipment: [],
+        plenums: [],
+        terminals: [],
+        ductRuns: [],
+        summary: `Blueprint layout preserved: skipped HVAC autopopulate because ${existingHvacOnLevel.length} explicit HVAC node(s) already exist on level ${levelId ?? 'default'}.`,
+      }
+    }
+  }
+
   const obstacles = extractHvacObstacles(nodes, levelId)
   const anatomy = compileBuildingAnatomy(nodes as Readonly<Record<string, KernelSceneNodeLike>>)
   const levelOpeningPrisms = anatomy.getOpeningPrisms(levelId)
@@ -1722,7 +1834,6 @@ export function planHvacAutoPopulate(
     ? round2(Math.max(0.18, Math.min(0.42, framingCtx.joistDepthIn * INCHES_TO_METERS)))
     : 0.2
   const lowerLevels = resolveLowerWalledLevels(nodes, levelId)
-  const bounds = sceneBounds(walls, rawRooms)
   const indoorBounds: XzBounds2D = {
     minX: bounds.maxX - bounds.minX > 0.35 ? round2(bounds.minX + 0.15) : round2(bounds.minX),
     maxX: bounds.maxX - bounds.minX > 0.35 ? round2(bounds.maxX - 0.15) : round2(bounds.maxX),
@@ -1781,59 +1892,6 @@ export function planHvacAutoPopulate(
     }
     return undefined
   }
-
-  // Synthesize a fallback room if scene has walls/bounds without explicit room polygons
-  const rooms =
-    rawRooms.length > 0
-      ? rawRooms
-      : [
-          {
-            id: 'room_default',
-            name: 'Main Conditioned Zone',
-            category: 'living' as const,
-            polygon: [
-              [bounds.minX, bounds.minZ],
-              [bounds.maxX, bounds.minZ],
-              [bounds.maxX, bounds.maxZ],
-              [bounds.minX, bounds.maxZ],
-            ] as const,
-            centroid: [bounds.cx, bounds.cz] as const,
-            areaSqm: Math.max(40, (bounds.maxX - bounds.minX) * (bounds.maxZ - bounds.minZ)),
-            areaSqft: round2(Math.max(40, (bounds.maxX - bounds.minX) * (bounds.maxZ - bounds.minZ)) * 10.7639),
-          },
-        ]
-
-  const load = calculateManualJLoad({
-    rooms: rooms.map((r) => ({
-      id: r.id,
-      name: r.name,
-      category: r.category,
-      areaSqft: r.areaSqft,
-      ceilingHeightFt: round2(levelH * 3.28084),
-    })),
-    climateZone,
-    occupancy,
-    wallR,
-    atticR,
-  })
-
-  const equipmentSpec = sizeHvacEquipment({
-    coolingTons: load.recommendedTons,
-    heatingBtuh: load.totalHeatingBtuh,
-    systemType,
-    refrigerant,
-    climateZone,
-  })
-
-  const bedrooms = Math.max(1, rooms.filter((r) => r.category === 'bedroom').length)
-  const bathrooms = rooms.filter((r) => r.category === 'bathroom').length
-  const hasKitchen = rooms.some((r) => roomHasKitchenZone(r))
-  const ventilation = calculateAshrae622Ventilation({
-    conditionedSqft: Math.max(400, load.conditionedSqft),
-    bedrooms,
-    bathrooms,
-    hasKitchen,
-  })
 
   const equipment: PlannedHvacEquipmentSpec[] = []
   const plenums: PlannedHvacPlenumSpec[] = []
@@ -3008,35 +3066,50 @@ export function planHvacAutoPopulate(
         baseCoord: number,
         lo: number,
         hi: number,
-        wallCoord: number,
         fixedCoord: number,
         axis: 'z' | 'x',
-      ): number => {
+      ): { coord: number; doorClear: boolean; plumbClear: boolean; sibClear: boolean; winClear: boolean } => {
         const safeLo = Math.min(lo, hi)
         const safeHi = Math.max(lo, hi)
-        const relevant = allExtPlumbingObstacles.filter((o) => {
-          const oc = axis === 'z' ? (o.box.minX + o.box.maxX) / 2 : (o.box.minZ + o.box.maxZ) / 2
-          return Math.abs(oc - wallCoord) <= 1.5
-        })
-        const isClear = (v: number): boolean => {
-          let minPlumbDist = Infinity
-          for (const o of relevant) {
-            const ov = axis === 'z' ? (o.box.minZ + o.box.maxZ) / 2 : (o.box.minX + o.box.maxX) / 2
-            const d = Math.abs(v - ov)
-            if (d < minPlumbDist) minPlumbDist = d
-          }
+        const evalCand = (v: number) => {
           const cx = axis === 'z' ? fixedCoord : v
           const cz = axis === 'z' ? v : fixedCoord
-          const clr = evaluateCondenserClearance(cx, cz, minPlumbDist)
-          return clr.plumbClear && clr.sibClear && clr.doorClear
+          let minPlumbDist = Infinity
+          for (const o of allExtPlumbingObstacles) {
+            const ox = (o.box.minX + o.box.maxX) / 2
+            const oz = (o.box.minZ + o.box.maxZ) / 2
+            const d = Math.hypot(cx - ox, cz - oz)
+            if (d < minPlumbDist) minPlumbDist = d
+          }
+          const { doorClear, plumbClear, sibClear, winClear } = evaluateCondenserClearance(cx, cz, minPlumbDist)
+          const shiftPenalty = Math.abs(v - baseCoord) * 1.5
+          const score =
+            (doorClear ? 300 : -450) +
+            (plumbClear ? 120 : -180) +
+            (sibClear ? 150 : -250) +
+            (winClear ? 12 : 0) -
+            shiftPenalty
+          return { coord: v, doorClear, plumbClear, sibClear, winClear, score }
         }
         const primary = clampToSpan(baseCoord, safeLo, safeHi)
-        if (isClear(primary)) return primary
+        const candidates: number[] = [primary]
         for (const d of [1.6, -1.6, 2.4, -2.4, 3.2, -3.2, 4.4, -4.4]) {
           const cand = round2(primary + d)
-          if (cand >= safeLo && cand <= safeHi && isClear(cand)) return cand
+          if (cand >= safeLo && cand <= safeHi && !candidates.some((e) => Math.abs(e - cand) < 0.15)) {
+            candidates.push(cand)
+          }
         }
-        return primary
+        if (safeHi - safeLo >= 1.0) {
+          for (const edge of [round2(safeLo), round2(safeHi)]) {
+            if (!candidates.some((e) => Math.abs(e - edge) < 0.15)) candidates.push(edge)
+          }
+        }
+        let best = evalCand(primary)
+        for (let i = 1; i < candidates.length; i++) {
+          const cur = evalCand(candidates[i]!)
+          if (cur.score > best.score) best = cur
+        }
+        return best
       }
 
       const sideSpecs: Array<{
@@ -3049,70 +3122,82 @@ export function planHvacAutoPopulate(
       }> = [
         (() => {
           const x = round2(unionBounds.minX - 0.95)
-          const z = pickClearAlongAxis(indoorPos[2], spanMinZ, spanMaxZ, unionBounds.minX, x, 'z')
+          const pick = pickClearAlongAxis(indoorPos[2], spanMinZ, spanMaxZ, x, 'z')
+          const z = pick.coord
           const alignedGap = Math.abs(zBounds.minX - unionBounds.minX)
           const dist = Math.hypot(x - indoorPos[0], z - indoorPos[2])
           const prefBonus = zone.preferredOutdoorSide === 'west' ? 45 : 0
-          const doorBonus = minDistToDoors(x, z) >= MIN_DOOR_CLEARANCE_M ? 180 : -350
-          const winPenalty = minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -12 : 0
+          const doorBonus = pick.doorClear ? 180 : -350
+          const plumbPenalty = pick.plumbClear ? 0 : -220
+          const sibPenalty = pick.sibClear ? 0 : -250
+          const winPenalty = pick.winClear ? 0 : -12
           return {
             side: 'west' as const,
             x,
             z,
             wallCoord: unionBounds.minX,
             alignedGap,
-            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + 2 + prefBonus + doorBonus + winPenalty,
+            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + 2 + prefBonus + doorBonus + plumbPenalty + sibPenalty + winPenalty,
           }
         })(),
         (() => {
           const x = round2(unionBounds.maxX + 0.95)
-          const z = pickClearAlongAxis(indoorPos[2], spanMinZ, spanMaxZ, unionBounds.maxX, x, 'z')
+          const pick = pickClearAlongAxis(indoorPos[2], spanMinZ, spanMaxZ, x, 'z')
+          const z = pick.coord
           const alignedGap = Math.abs(zBounds.maxX - unionBounds.maxX)
           const dist = Math.hypot(x - indoorPos[0], z - indoorPos[2])
           const prefBonus = zone.preferredOutdoorSide === 'east' ? 45 : 0
-          const doorBonus = minDistToDoors(x, z) >= MIN_DOOR_CLEARANCE_M ? 180 : -350
-          const winPenalty = minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -12 : 0
+          const doorBonus = pick.doorClear ? 180 : -350
+          const plumbPenalty = pick.plumbClear ? 0 : -220
+          const sibPenalty = pick.sibClear ? 0 : -250
+          const winPenalty = pick.winClear ? 0 : -12
           return {
             side: 'east' as const,
             x,
             z,
             wallCoord: unionBounds.maxX,
             alignedGap,
-            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + 2 + prefBonus + doorBonus + winPenalty,
+            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + 2 + prefBonus + doorBonus + plumbPenalty + sibPenalty + winPenalty,
           }
         })(),
         (() => {
           const z = round2(unionBounds.minZ - 0.95)
-          const x = pickClearAlongAxis(indoorPos[0], spanMinX, spanMaxX, unionBounds.minZ, z, 'x')
+          const pick = pickClearAlongAxis(indoorPos[0], spanMinX, spanMaxX, z, 'x')
+          const x = pick.coord
           const alignedGap = Math.abs(zBounds.minZ - unionBounds.minZ)
           const dist = Math.hypot(x - indoorPos[0], z - indoorPos[2])
           const prefBonus = zone.preferredOutdoorSide === 'north' ? 45 : 0
-          const doorBonus = minDistToDoors(x, z) >= MIN_DOOR_CLEARANCE_M ? 180 : -350
-          const winPenalty = minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -12 : 0
+          const doorBonus = pick.doorClear ? 180 : -350
+          const plumbPenalty = pick.plumbClear ? 0 : -220
+          const sibPenalty = pick.sibClear ? 0 : -250
+          const winPenalty = pick.winClear ? 0 : -12
           return {
             side: 'north' as const,
             x,
             z,
             wallCoord: unionBounds.minZ,
             alignedGap,
-            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + prefBonus + doorBonus + winPenalty,
+            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + prefBonus + doorBonus + plumbPenalty + sibPenalty + winPenalty,
           }
         })(),
         (() => {
           const z = round2(unionBounds.maxZ + 0.95)
-          const x = pickClearAlongAxis(indoorPos[0], spanMinX, spanMaxX, unionBounds.maxZ, z, 'x')
+          const pick = pickClearAlongAxis(indoorPos[0], spanMinX, spanMaxX, z, 'x')
+          const x = pick.coord
           const alignedGap = Math.abs(zBounds.maxZ - unionBounds.maxZ)
           const dist = Math.hypot(x - indoorPos[0], z - indoorPos[2])
           const prefBonus = zone.preferredOutdoorSide === 'south' ? 45 : 0
-          const doorBonus = minDistToDoors(x, z) >= MIN_DOOR_CLEARANCE_M ? 180 : -350
-          const winPenalty = minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -12 : 0
+          const doorBonus = pick.doorClear ? 180 : -350
+          const plumbPenalty = pick.plumbClear ? 0 : -220
+          const sibPenalty = pick.sibClear ? 0 : -250
+          const winPenalty = pick.winClear ? 0 : -12
           return {
             side: 'south' as const,
             x,
             z,
             wallCoord: unionBounds.maxZ,
             alignedGap,
-            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + prefBonus + doorBonus + winPenalty,
+            score: (alignedGap <= 0.35 ? 100 : -alignedGap * 25) - dist * 3 + prefBonus + doorBonus + plumbPenalty + sibPenalty + winPenalty,
           }
         })(),
       ]
@@ -3127,23 +3212,20 @@ export function planHvacAutoPopulate(
         baseCoord: number,
         lo: number,
         hi: number,
-        wallCoord: number,
+        _wallCoord: number,
         fixedCoord: number,
         axis: 'z' | 'x',
       ): { coord: number; doorClear: boolean; plumbClear: boolean; sibClear: boolean } => {
         const safeLo = Math.min(lo, hi)
         const safeHi = Math.max(lo, hi)
-        const extWallObstacles = allExtPlumbingObstacles.filter((o) => {
-          const oc = axis === 'z' ? (o.box.minX + o.box.maxX) / 2 : (o.box.minZ + o.box.maxZ) / 2
-          return Math.abs(oc - wallCoord) <= 1.5
-        })
         const evalCand = (v: number) => {
           const cx = axis === 'z' ? fixedCoord : v
           const cz = axis === 'z' ? v : fixedCoord
           let minPlumbDist = Infinity
-          for (const o of extWallObstacles) {
-            const ov = axis === 'z' ? (o.box.minZ + o.box.maxZ) / 2 : (o.box.minX + o.box.maxX) / 2
-            const d = Math.abs(v - ov)
+          for (const o of allExtPlumbingObstacles) {
+            const ox = (o.box.minX + o.box.maxX) / 2
+            const oz = (o.box.minZ + o.box.maxZ) / 2
+            const d = Math.hypot(cx - ox, cz - oz)
             if (d < minPlumbDist) minPlumbDist = d
           }
           const { doorClear, plumbClear, sibClear, winClear } = evaluateCondenserClearance(cx, cz, minPlumbDist)
@@ -4425,8 +4507,8 @@ export function planHvacAutoPopulate(
             let targetX = room.centroid[0]
             let targetZ = room.centroid[1]
             if (regCount >= 4 && rSpanX >= 3.2 && rSpanZ >= 3.2) {
-              // 2xN balanced ceiling grid for large open rooms (Great Rooms, Open Living)
-              const cols = 2
+              // 2xN balanced ceiling grid for large open rooms (orient N along the longer room axis)
+              const cols = rSpanX >= rSpanZ ? Math.ceil(regCount / 2) : 2
               const rows = Math.ceil(regCount / cols)
               const col = i % cols
               const row = Math.floor(i / cols)

@@ -6,6 +6,9 @@
 import type { PluginAgentTools } from '@pascal-app/core/agent-tools'
 import { z } from 'zod'
 import { HVAC_PLUGIN_ID, HVAC_PLUGIN_VERSION } from './imc/constants'
+import { HVAC_SYSTEM_TYPE_INPUT_VALUES, normalizeHvacSystemType } from './imc/tables'
+
+const HvacSystemTypeSchema = z.enum(HVAC_SYSTEM_TYPE_INPUT_VALUES).transform(normalizeHvacSystemType)
 
 const Vec3 = z.tuple([z.number(), z.number(), z.number()])
 
@@ -194,15 +197,14 @@ export const hvacAgentTools: PluginAgentTools = {
         codeEdition: z.enum(['IMC-2021', 'UMC-2021']).default('IMC-2021'),
         occupancy: z.enum(['residential', 'commercial']).default('residential'),
         climateZone: ClimateZone.default('4A'),
-        systemType: z
-          .enum(['split-heat-pump', 'split-gas-furnace', 'mini-split-multizone', 'rooftop-package'])
-          .default('split-heat-pump'),
+        systemType: HvacSystemTypeSchema.default('split-heat-pump'),
         plenumLocation: z.enum(['attic', 'crawlspace', 'basement', 'conditioned-soffit']).default('attic'),
         refrigerant: z.enum(['R-454B', 'R-32', 'R-410A']).optional(),
         includeErv: z.boolean().default(true),
         includeExhaustFans: z.boolean().default(true),
         clearExisting: z.boolean().default(true),
         syncOnly: z.boolean().default(false),
+        preserveBlueprintLayout: z.boolean().optional(),
       },
       annotations: { destructiveHint: true, idempotentHint: false },
     },
@@ -216,9 +218,7 @@ export const hvacAgentTools: PluginAgentTools = {
         codeEdition: z.enum(['IMC-2021', 'UMC-2021']).default('IMC-2021'),
         climateZone: ClimateZone.default('4A'),
         occupancy: z.enum(['residential', 'commercial']).default('residential'),
-        systemType: z
-          .enum(['split-heat-pump', 'split-gas-furnace', 'mini-split-multizone', 'rooftop-package'])
-          .default('split-heat-pump'),
+        systemType: HvacSystemTypeSchema.default('split-heat-pump'),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
