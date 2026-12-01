@@ -228,7 +228,14 @@ export function auditSceneHvac(
       list.push(eq.id)
       levelCoolingCoils.set(eqLevelKey, list)
     }
-    if (spec?.needsCondensate) {
+    const producesCondensate =
+      Boolean(spec?.needsCondensate) &&
+      (kind === 'gas-furnace-80' || kind === 'air-handler'
+        ? typeof eq.coolingTons === 'number'
+          ? eq.coolingTons > 0
+          : true
+        : true)
+    if (producesCondensate && spec) {
       if (!spec.isOutdoor && eq.hasSecondaryDrainPan === false) {
         push({
           severity: 'error',

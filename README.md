@@ -4,14 +4,14 @@
 [![Pascal Plugin API v1](https://img.shields.io/badge/Pascal_Plugin_API-v1-38bdf8.svg)](https://github.com/pascalorg/editor)
 [![Kernel](https://img.shields.io/badge/Kernel-%40kruschdev%2Fpascal--mep--kernel-a78bfa.svg)](https://github.com/kruschdev/pascal-mep-kernel)
 [![3D CAD Models](https://img.shields.io/badge/MIT_3D_CAD_Models-42_.glb-10b981.svg)](./docs/CAD-CATALOG.md)
-[![IMC Tests](https://img.shields.io/badge/Tests-139%2F139_Passing-22c55e.svg)](./src/__tests__)
+[![IMC Tests](https://img.shields.io/badge/Tests-160%2F160_Passing-22c55e.svg)](./src/__tests__)
 
 An open-source, MIT-licensed **Residential and Light-Commercial IMC / UMC / ACCA Manual J-D-S / ASHRAE 62.1-62.2 / ASHRAE 90.1 / IECC HVAC** plugin for [Pascal Editor](https://github.com/pascalorg/editor).
 
 I built `@kruschdev/pascal-plugin-hvac` on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) to complete the 4-trade MEP stack inside Pascal Editor alongside Structural (Priority #1), Plumbing (Priority #2), and Electrical (Priority #4). Every calculation runs deterministically in TypeScript with zero cloud dependencies, zero global CSS, and strict runtime boundary isolation across all 6 subpath exports.
 
 > [!NOTE]
-> **Verification Status:** Verified with `139 / 139` deterministic unit tests (`2,006` assertions), `5 / 5` entry boundary gates, `12 / 12` zero-error community homes (with strict `IMC 601.5 / IRC R302.5.2` garage air-separation), and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House with automatic West 4-Ton + East 2-Ton dual-wing zoning and zero courtyard ducts).
+> **Verification Status:** Verified with `160 / 160` deterministic unit tests (`2,240` assertions), `5 / 5` entry boundary gates, `12 / 12` zero-error community homes (with strict `IMC 601.5 / IRC R302.5.2` garage air-separation), and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House with automatic West 4-Ton + East 2-Ton dual-wing zoning and zero courtyard ducts).
 
 ## 4-Trade Coordinated Cutaway (Shared `@kruschdev/pascal-mep-kernel`)
 
@@ -109,7 +109,7 @@ registerPluginChatExtension(hvacChatExtension)
 
 ```bash
 bun install
-bun run check              # tsc + 139/139 tests + 5/5 entry boundary gates + ESM build
+bun run check              # tsc + 160/160 tests + 5/5 entry boundary gates + ESM build
 bun run export:cad         # Export all 42 .glb CAD assets into assets/cad/
 bun run render:cad-thumbs  # Re-render all 42 thumbnails + 6x7 contact sheet
 bun run render:cutaway     # Re-render 4-panel 3D Air Handler Cutaway showcase

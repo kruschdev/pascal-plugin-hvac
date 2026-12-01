@@ -11,6 +11,7 @@
  * Framework-free: zero React, Three.js, or `@pascal-app/*` imports.
  */
 
+import { type SceneNodeLike, resolveNodeLevelId } from './framing-interop'
 import { flatOvalEquivalentDiameterIn } from './sizing'
 import { type DuctMaterial, HVAC_EQUIPMENT_SPECS, INCHES_TO_METERS, METERS_TO_FEET, type OccupancyType } from './tables'
 
@@ -1274,15 +1275,41 @@ export function extractSceneDuctNetwork(
   }
   const rawItems: ManualDNetworkItem[] = []
   const rawItemAirflow = new Map<string, NetworkAirflowType>()
-  const ports: DuctPortRef[] = []
-  const segmentPolylines: Array<{ itemRef: string; airflowType: NetworkAirflowType; path: ReadonlyArray<Vec3> }> = []
+  const portsByLevel = new Map<string, DuctPortRef[]>()
+  const segmentsByLevel = new Map<
+    string,
+    Array<{ itemRef: string; airflowType: NetworkAirflowType; path: ReadonlyArray<Vec3> }>
+  >()
   const explicitLinks: Array<{ fromRef: string; toRef: string; airflowType: NetworkAirflowType }> = []
 
+  const pushPort = (levelKey: string, port: DuctPortRef): void => {
+    let list = portsByLevel.get(levelKey)
+    if (!list) {
+      list = []
+      portsByLevel.set(levelKey, list)
+    }
+    list.push(port)
+  }
+
+  const pushSegment = (
+    levelKey: string,
+    seg: { itemRef: string; airflowType: NetworkAirflowType; path: ReadonlyArray<Vec3> },
+  ): void => {
+    let list = segmentsByLevel.get(levelKey)
+    if (!list) {
+      list = []
+      segmentsByLevel.set(levelKey, list)
+    }
+    list.push(seg)
+  }
+
+  const sceneNodes = nodes as unknown as Readonly<Record<string, SceneNodeLike>>
   const sortedNodes = Object.values(nodes)
     .filter((n): n is LooseSceneNode => Boolean(n && typeof n === 'object' && typeof n.id === 'string' && n.id.length > 0))
     .sort((a, b) => a.id.localeCompare(b.id))
 
   for (const node of sortedNodes) {
+    const levelKey = resolveNodeLevelId(sceneNodes, node as unknown as SceneNodeLike) ?? '__root__'
     if (node.type === 'hvac:equipment' && isFiniteVec3(node.position)) {
       const kind = node.equipmentKind ?? ''
       if (
@@ -1300,47 +1327,47 @@ export function extractSceneDuctNetwork(
           kind === 'bath-exhaust-fan' || kind === 'range-hood' ? 'exhaust' : 'unknown'
         rawItems.push({ id: node.id, elementRef: node.id, kind: 'equipment', airflowType, connectedItemRefs: [] })
         rawItemAirflow.set(node.id, airflowType)
-        ports.push({ itemRef: node.id, position: node.position, airflowType })
+        pushPort(levelKey, { itemRef: node.id, position: node.position, airflowType })
 
         const yaw = extractYawRad(node.rotation)
         const spec = HVAC_EQUIPMENT_SPECS[kind as keyof typeof HVAC_EQUIPMENT_SPECS]
         const [wM, hM, dM] = spec?.dimensionsM ?? [0.56, 1.38, 0.56]
 
         if (kind === 'rooftop-package-unit') {
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0.32, -0.45, 0], yaw)), airflowType: 'supply' })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0.32, -0.6, 0], yaw)), airflowType: 'supply' })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-0.38, -0.45, 0], yaw)), airflowType: 'return' })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-0.38, -0.6, 0], yaw)), airflowType: 'return' })
+          for (const dy of [-0.45, -0.6, -0.75, -0.9]) {
+            pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([0.32, dy, 0], yaw)), airflowType: 'supply' })
+            pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([-0.38, dy, 0], yaw)), airflowType: 'return' })
+          }
         } else if (node.orientation === 'horizontal') {
           const horizH = positiveFiniteNumber(node.heightM) ?? 0.52
           const horizPortY = 0.05 + Math.min(0.24, horizH * 0.35)
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0.66, horizPortY, 0], yaw)), airflowType: 'supply' })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-0.66, horizPortY, 0], yaw)), airflowType: 'return' })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([0.66, horizPortY, 0], yaw)), airflowType: 'supply' })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([-0.66, horizPortY, 0], yaw)), airflowType: 'return' })
         } else if (kind === 'erv-ventilator' || kind === 'dehumidifier-whole-house') {
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-wM / 2, hM * 0.5, 0], yaw)), airflowType })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([wM / 2, hM * 0.5, 0], yaw)), airflowType })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([-wM / 2, hM * 0.5, 0], yaw)), airflowType })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([wM / 2, hM * 0.5, 0], yaw)), airflowType })
         } else if (kind === 'bath-exhaust-fan' || kind === 'range-hood') {
-          ports.push({
+          pushPort(levelKey, {
             itemRef: node.id,
             position: [node.position[0], node.position[1] + hM * 0.5, node.position[2]],
             airflowType,
           })
         } else {
           // Vertical air-handler / gas-furnace: top supply collar + 4 side return faces at y + 0.25 m
-          ports.push({
+          pushPort(levelKey, {
             itemRef: node.id,
             position: [node.position[0], node.position[1] + hM, node.position[2]],
             airflowType: 'supply',
           })
-          ports.push({
+          pushPort(levelKey, {
             itemRef: node.id,
             position: [node.position[0], node.position[1] + hM + 0.12, node.position[2]],
             airflowType: 'supply',
           })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([-wM / 2, 0.25, 0], yaw)), airflowType: 'return' })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([wM / 2, 0.25, 0], yaw)), airflowType: 'return' })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0.25, -dM / 2], yaw)), airflowType: 'return' })
-          ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0.25, dM / 2], yaw)), airflowType: 'return' })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([-wM / 2, 0.25, 0], yaw)), airflowType: 'return' })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([wM / 2, 0.25, 0], yaw)), airflowType: 'return' })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([0, 0.25, -dM / 2], yaw)), airflowType: 'return' })
+          pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([0, 0.25, dM / 2], yaw)), airflowType: 'return' })
         }
       }
     } else if (node.type === 'hvac-equipment' && isFiniteVec3(node.position)) {
@@ -1350,8 +1377,8 @@ export function extractSceneDuctNetwork(
       const h = positiveFiniteNumber(node.height) ?? 1.4
       rawItems.push({ id: node.id, elementRef: node.id, kind: 'equipment', airflowType: 'unknown', connectedItemRefs: [] })
       rawItemAirflow.set(node.id, 'unknown')
-      ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, h, 0], rotYRad)), airflowType: 'supply' })
-      ports.push({ itemRef: node.id, position: add3(node.position, rotY([-w / 2, h * 0.35, 0], rotYRad)), airflowType: 'return' })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([0, h, 0], rotYRad)), airflowType: 'supply' })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([-w / 2, h * 0.35, 0], rotYRad)), airflowType: 'return' })
     } else if (node.type === 'hvac:plenum' && isFiniteVec3(node.position)) {
       const airflowType: NetworkAirflowType =
         node.plenumKind === 'supply-plenum' || node.plenumKind === 'zone-damper-manifold'
@@ -1370,12 +1397,15 @@ export function extractSceneDuctNetwork(
       rawItemAirflow.set(node.id, airflowType)
       const yaw = extractYawRad(node.rotation)
       const halfW = ((positiveFiniteNumber(node.widthIn) ?? 18) * INCHES_TO_METERS) / 2
+      const halfH = ((positiveFiniteNumber(node.heightIn) ?? 10) * INCHES_TO_METERS) / 2
       const halfD = ((positiveFiniteNumber(node.depthIn) ?? 24) * INCHES_TO_METERS) / 2
-      ports.push({ itemRef: node.id, position: node.position, airflowType })
-      ports.push({ itemRef: node.id, position: add3(node.position, rotY([-halfW, 0, 0], yaw)), airflowType })
-      ports.push({ itemRef: node.id, position: add3(node.position, rotY([halfW, 0, 0], yaw)), airflowType })
-      ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0, -halfD], yaw)), airflowType })
-      ports.push({ itemRef: node.id, position: add3(node.position, rotY([0, 0, halfD], yaw)), airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: node.position, airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([-halfW, 0, 0], yaw)), airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([halfW, 0, 0], yaw)), airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, [0, -halfH, 0]), airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, [0, halfH, 0]), airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([0, 0, -halfD], yaw)), airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: add3(node.position, rotY([0, 0, halfD], yaw)), airflowType })
     } else if (node.type === 'duct-fitting' && isFiniteVec3(node.position)) {
       const airflowType = mapDuctSystemToAirflow(node.system)
       if (airflowType === null) continue
@@ -1395,7 +1425,7 @@ export function extractSceneDuctNetwork(
       })
       rawItemAirflow.set(node.id, airflowType)
       for (const pt of nativeFittingPortPositions(node)) {
-        ports.push({ itemRef: node.id, position: pt, airflowType })
+        pushPort(levelKey, { itemRef: node.id, position: pt, airflowType })
       }
     } else if ((node.type === 'hvac:terminal' || node.type === 'duct-terminal') && isFiniteVec3(node.position)) {
       const airflowType = mapTerminalKindToAirflow(node.terminalKind ?? node.terminalType)
@@ -1420,13 +1450,13 @@ export function extractSceneDuctNetwork(
             : node.mount === 'wall'
               ? rotX([0, -NATIVE_TERMINAL_COLLAR_M, 0], Math.PI / 2)
               : [0, -NATIVE_TERMINAL_COLLAR_M, 0]
-        ports.push({
+        pushPort(levelKey, {
           itemRef: node.id,
           position: add3(node.position, rotY(mountOffset, rotYRad)),
           airflowType,
         })
       } else {
-        ports.push({ itemRef: node.id, position: node.position, airflowType })
+        pushPort(levelKey, { itemRef: node.id, position: node.position, airflowType })
       }
     } else if (
       (node.type === 'hvac:duct-run' || node.type === 'duct-segment') &&
@@ -1464,9 +1494,9 @@ export function extractSceneDuctNetwork(
       })
       rawItemAirflow.set(node.id, airflowType)
       // Register ONLY endpoints for port-to-port matching so parallel ducts in adjacent bays never fuse
-      ports.push({ itemRef: node.id, position: node.path[0]!, airflowType })
-      ports.push({ itemRef: node.id, position: node.path[node.path.length - 1]!, airflowType })
-      segmentPolylines.push({ itemRef: node.id, airflowType, path: node.path })
+      pushPort(levelKey, { itemRef: node.id, position: node.path[0]!, airflowType })
+      pushPort(levelKey, { itemRef: node.id, position: node.path[node.path.length - 1]!, airflowType })
+      pushSegment(levelKey, { itemRef: node.id, airflowType, path: node.path })
 
       if (typeof node.sourceNodeId === 'string' && node.sourceNodeId.length > 0) {
         explicitLinks.push({ fromRef: node.id, toRef: node.sourceNodeId, airflowType })
@@ -1477,23 +1507,36 @@ export function extractSceneDuctNetwork(
     }
   }
 
-  const adj = connectCoincidentDuctPorts(ports, { toleranceM })
-
-  // Tap-snap branch/plenum endpoints that land directly on the interior of a compatible duct segment
+  // Partition port-coincidence and interior segment tap-snapping strictly by resolved level (`HVC-B1`)
+  // so level-local `[x, y, z]` coordinates on Floor 2 never fuse onto Floor 1's duct graph.
   const tolSq = toleranceM * toleranceM
   const adjSet = new Map<string, Set<string>>()
-  for (const item of rawItems) adjSet.set(item.elementRef, new Set(adj.get(item.elementRef) ?? []))
-  for (const port of ports) {
-    const pSys = port.airflowType ?? 'unknown'
-    for (const seg of segmentPolylines) {
-      if (seg.itemRef === port.itemRef) continue
-      if (pSys !== 'unknown' && seg.airflowType !== 'unknown' && pSys !== seg.airflowType) continue
-      if (adjSet.get(port.itemRef)?.has(seg.itemRef)) continue
-      for (let i = 1; i < seg.path.length; i += 1) {
-        if (distSqPointToSegment3D(port.position, seg.path[i - 1]!, seg.path[i]!) <= tolSq) {
-          adjSet.get(port.itemRef)?.add(seg.itemRef)
-          adjSet.get(seg.itemRef)?.add(port.itemRef)
-          break
+  for (const item of rawItems) adjSet.set(item.elementRef, new Set())
+
+  const levelKeys = new Set<string>([...portsByLevel.keys(), ...segmentsByLevel.keys()])
+  for (const levelKey of levelKeys) {
+    const levelPorts = portsByLevel.get(levelKey) ?? []
+    const levelSegments = segmentsByLevel.get(levelKey) ?? []
+    if (levelPorts.length > 0) {
+      const adj = connectCoincidentDuctPorts(levelPorts, { toleranceM })
+      for (const [itemRef, neighbors] of adj) {
+        const set = adjSet.get(itemRef)
+        if (!set) continue
+        for (const nbr of neighbors) set.add(nbr)
+      }
+    }
+    for (const port of levelPorts) {
+      const pSys = port.airflowType ?? 'unknown'
+      for (const seg of levelSegments) {
+        if (seg.itemRef === port.itemRef) continue
+        if (pSys !== 'unknown' && seg.airflowType !== 'unknown' && pSys !== seg.airflowType) continue
+        if (adjSet.get(port.itemRef)?.has(seg.itemRef)) continue
+        for (let i = 1; i < seg.path.length; i += 1) {
+          if (distSqPointToSegment3D(port.position, seg.path[i - 1]!, seg.path[i]!) <= tolSq) {
+            adjSet.get(port.itemRef)?.add(seg.itemRef)
+            adjSet.get(seg.itemRef)?.add(port.itemRef)
+            break
+          }
         }
       }
     }

@@ -155,7 +155,8 @@ export const hvacAgentOperations = {
               : tons > 0
                 ? Math.round(tons * 12000)
                 : 0
-    const needsCondensate = kind === 'gas-furnace-80' ? tons > 0 : spec.needsCondensate
+    const needsCondensate =
+      !spec.isOutdoor && (kind === 'gas-furnace-80' || kind === 'air-handler' ? tons > 0 : spec.needsCondensate)
     const nodeName = input.name ?? spec.label
     const node = {
       object: 'node',
@@ -172,6 +173,7 @@ export const hvacAgentOperations = {
       coolingTons: tons,
       heatingBtuh,
       gasBtuh,
+      ...(kind === 'air-handler' ? { heatStripKw } : {}),
       airflowCfm: tons > 0 ? Math.round(tons * 400) : kind === 'bath-exhaust-fan' ? 80 : kind === 'range-hood' ? 250 : 120,
       seer2: tons > 0 ? 15.2 : 0,
       hspf2: tons > 0 && isHeatPump ? 7.5 : 0,
@@ -593,6 +595,7 @@ export const hvacAgentOperations = {
       detoured: boolean
       clashes: HvacObstacle[]
       clearances: DuctFramingClearance[]
+      warnings?: string[]
     }
     changes: HvacOpChanges
   } => {
@@ -650,6 +653,7 @@ export const hvacAgentOperations = {
     let lengthFt: number
     let detoured: boolean
     let clashes: HvacObstacle[]
+    let routeWarnings: string[] = []
 
     if (system === 'condensate-drain') {
       const r = routeCondensateDrain({ from: input.from, to: input.to, obstacles })
@@ -657,6 +661,7 @@ export const hvacAgentOperations = {
       lengthFt = r.lengthFt
       detoured = r.detoured
       clashes = r.clashes
+      routeWarnings = r.warnings
     } else {
       const halfSpan =
         shape === 'round'
@@ -727,6 +732,7 @@ export const hvacAgentOperations = {
         detoured,
         clashes,
         clearances,
+        ...(routeWarnings.length > 0 ? { warnings: routeWarnings } : {}),
       },
       changes: { create: [{ node, parentId: levelId }] },
     }

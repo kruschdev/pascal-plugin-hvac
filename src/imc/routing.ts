@@ -2247,6 +2247,7 @@ export function routeCondensateDrain(params: {
   lengthFt: number
   detoured: boolean
   clashes: HvacObstacle[]
+  warnings: string[]
 } {
   const {
     from,
@@ -2582,12 +2583,21 @@ export function routeCondensateDrain(params: {
     })
   }
 
+  const measured = measureCondensateSlope(best)
+  const warnings: string[] = []
+  if (from[1] < to[1]) {
+    warnings.push(
+      `IMC 307.2.1: Condensate target elevation (${to[1]}m) is above source pan (${from[1]}m); gravity condensate cannot drain uphill without a condensate pump.`,
+    )
+  }
+
   return {
     path: best,
-    slopeInPerFt,
+    slopeInPerFt: measured.overallSlopeInPerFt,
     lengthFt: round2(polylineLengthM(best) * METERS_TO_FEET),
     detoured,
     clashes,
+    warnings,
   }
 }
 

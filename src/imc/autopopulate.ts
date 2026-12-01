@@ -178,6 +178,7 @@ export type PlannedHvacEquipmentSpec = {
   coolingTons: number
   heatingBtuh: number
   gasBtuh: number
+  heatStripKw?: number
   airflowCfm: number
   seer2: number
   hspf2: number
@@ -1943,6 +1944,21 @@ export function planHvacAutoPopulate(
   const useTrueAtticPlenum = plenumLocation === 'attic' && roofEnvelope.hasRoofAbove && systemType !== 'rooftop-package'
   const atticPlatformY = round2(levelH + 0.08)
 
+  // Helper to clamp exterior wall penetration height strictly below roof rafters or upper-story floor slab (VIS-01 / HVA-BUG-03 / R2-HVC-03 / R6-BUG-01)
+  const clampExteriorExitY = (wx: number, wz: number, desiredY: number, halfSpan: number): number => {
+    const soffitExitY = round2(Math.min(levelH - Math.max(0.18, halfSpan + 0.08), desiredY))
+    if (!roofEnvelope.hasRoofAbove || (!useTrueAtticPlenum && (plenumLocation === 'attic' || plenumLocation === 'conditioned-soffit'))) {
+      return soffitExitY
+    }
+    const roofForClamp = atticRoof ?? overheadRoof
+    if (!roofForClamp) return desiredY
+    const wallX = clampToSpan(wx, bounds.minX, bounds.maxX)
+    const wallZ = clampToSpan(wz, bounds.minZ, bounds.maxZ)
+    const roofCap = roofForClamp.roofYAt(wallX, wallZ) - halfSpan - 0.1
+    if (roofCap <= levelH + 0.05) return soffitExitY
+    return round2(Math.min(desiredY, roofCap))
+  }
+
   // Shared upper-story ground-plane geometry for outdoor condenser grounding (VIS-V3-03)
   const isUpperStory = lowerLevels.cumulativeBelowHeightM > 0.1
   const gradeY = isUpperStory ? round2(-lowerLevels.cumulativeBelowHeightM) : 0
@@ -2155,6 +2171,37 @@ export function planHvacAutoPopulate(
       return `${prefix}_sync_${idx}`
     }
 
+    const syncAuxObstacles: HvacObstacle[] = [...obstacles]
+    for (const n of all) {
+      if (!belongsToLevel(nodes, n, levelId)) continue
+      if (n.type === 'hvac:duct-run' && Array.isArray(n.path) && n.path.length >= 2) {
+        const dShape = n.shape === 'rectangular' ? 'rectangular' : 'round'
+        const dW = typeof n.width === 'number' && Number.isFinite(n.width) && n.width > 0 ? n.width : 6
+        const dH = typeof n.height === 'number' && Number.isFinite(n.height) && n.height > 0 ? n.height : 6
+        const dDiam = typeof n.diameter === 'number' && Number.isFinite(n.diameter) && n.diameter > 0 ? n.diameter : 6
+        syncAuxObstacles.push(
+          ...plannedSpecsToObstacles([], [], [
+            {
+              id: n.id,
+              name: typeof n.name === 'string' ? n.name : n.id,
+              system: 'supply-branch',
+              shape: dShape,
+              material: 'galvanized-sheet',
+              width: dW,
+              height: dH,
+              diameter: dDiam,
+              path: n.path as Vec3[],
+              airflowCfm: 0,
+              velocityFpm: 0,
+              frictionRateInWgPer100Ft: 0,
+              insulationR: 0,
+              showFramingClearances: false,
+            },
+          ]),
+        )
+      }
+    }
+
     const routeSyncedExhaust = (eqId: string, eqPos: Vec3, ek: 'range-hood' | 'bath-exhaust-fan', roomLabel: string) => {
       const exCfm = ek === 'range-hood' ? 250 : 80
       const exMat = ek === 'range-hood' ? IMC_RULE_THRESHOLDS.rangeHoodRequiredMaterial : 'galvanized-sheet'
@@ -2162,38 +2209,59 @@ export function planHvacAutoPopulate(
       const exDiam = Math.max(ek === 'range-hood' ? 6 : 4, exSized.diameterIn)
       const exHalf = Math.max(0.06, (exDiam * 0.0254) / 2)
       const exMaxY = maxPlenumYFor(exHalf)
-      const exPlenumY = syncUseTrueAttic
-        ? round2(Math.min(levelH + ceilingJoistClearM + exHalf + 0.04, exMaxY ?? levelH + ceilingJoistClearM + exHalf + 0.04))
-        : round2(levelH - Math.max(0.16, exHalf + 0.06))
-      const snaps =
-        walls.length > 0
-          ? findNearestExteriorWallPoints({
-              origin: [eqPos[0], eqPos[2]],
-              walls,
-              rooms: rawRooms,
-              outwardOffsetM: 0.14,
-              cornerInsetM: 0.35,
-              extraOffsetsM: [],
-            })
-          : []
-      const exitXz: readonly [number, number] =
-        snaps.length > 0 ? snaps[0]!.point : [round2(bounds.maxX + 0.14), eqPos[2]]
-      const exitY = round2(Math.min(exPlenumY, levelH - 0.16))
+      const exCappedBelowSlab =
+        plenumLocation === 'conditioned-soffit' || !roofEnvelope.hasRoofAbove || systemType === 'rooftop-package'
+      const exSoffitCapY = round2(levelH - Math.max(0.16, exHalf + 0.06))
+      const exOverheadMaxY = overheadRoof ? round2(Math.max(exSoffitCapY, ridgePeakY - exHalf - 0.1)) : undefined
+      const rawExPlenumY = exCappedBelowSlab ? exSoffitCapY : round2(levelH + ceilingJoistClearM + exHalf + 0.04)
+      const exUpperCapY =
+        exMaxY !== undefined && exMaxY > 0
+          ? exOverheadMaxY !== undefined
+            ? Math.min(exMaxY, exOverheadMaxY)
+            : exMaxY
+          : exOverheadMaxY
+      const exPlenumY = exCappedBelowSlab
+        ? rawExPlenumY
+        : exUpperCapY !== undefined
+          ? Math.min(rawExPlenumY, exUpperCapY) <= levelH + 0.05
+            ? exSoffitCapY
+            : Math.min(rawExPlenumY, exUpperCapY)
+          : rawExPlenumY
       const startPt: Vec3 = [eqPos[0], round2(eqPos[1] + (ek === 'range-hood' ? 0.25 : 0.06)), eqPos[2]]
-      const route = routeHvacDuctRun({
+      const syncTargets = buildHeaderSafeExteriorExhaustTargets({
+        origin: [eqPos[0], eqPos[2]],
+        desiredExitY: exPlenumY,
+        ductHalfSpan: exHalf,
+        walls,
+        rawRooms,
+        obstacles: syncAuxObstacles,
+        openingPrisms: levelOpeningPrisms,
+        bounds,
+        indoorBounds,
+        wallMinX,
+        wallMaxX,
+        wallMinZ,
+        wallMaxZ,
+        clampExteriorExitY,
+        footprintContains,
+      })
+      const exRouteMaxY = exCappedBelowSlab ? exSoffitCapY : exUpperCapY
+      const route = routeHeaderSafeExhaustRun({
         from: startPt,
-        to: [exitXz[0], exitY, exitXz[1]],
+        targets: syncTargets,
         plenumY: exPlenumY,
-        maxPlenumY: exMaxY,
-        ductHalfSpanM: exHalf,
-        allowDiagonalBranch: false,
-        obstacles,
-        roofEnvelope: atticRoof,
+        maxPlenumY: exRouteMaxY,
+        ductHalfSpan: exHalf,
+        obstacles: syncAuxObstacles,
+        openingPrisms: levelOpeningPrisms,
+        indoorBounds,
+        roofEnvelope: overheadRoof,
+        footprintContains,
         interiorCorridorSpines,
         cavityContext,
         plenumLocation,
       })
-      syncDuctRuns.push({
+      const ductSpec: PlannedHvacDuctRunSpec = {
         id: nextSyncId('hvacduct'),
         name:
           ek === 'range-hood'
@@ -2212,7 +2280,10 @@ export function planHvacAutoPopulate(
         insulationR: effectiveDuctR(route.path),
         sourceNodeId: eqId,
         showFramingClearances: true,
-      })
+      }
+      syncDuctRuns.push(ductSpec)
+      syncAuxObstacles.push(...plannedSpecsToObstacles([], [], [ductSpec]))
+      reservePlannedSpecsOnOccupancy(levelOccupancy, [], [], [ductSpec])
     }
 
     for (const item of detectedFurnishingItems) {
@@ -2343,7 +2414,7 @@ export function planHvacAutoPopulate(
         const hoodY = round2(Math.min(levelH - 0.5, 1.78))
         const hoodPos: Vec3 = [item.position[0], hoodY, item.position[2]]
         const roomLabel = containingRoom?.name ?? item.roomName ?? 'Kitchen'
-        syncEquipment.push({
+        const hoodSpec: PlannedHvacEquipmentSpec = {
           id: hoodId,
           name: `${roomLabel} Range Hood (250 CFM)`,
           equipmentKind: 'range-hood',
@@ -2363,16 +2434,55 @@ export function planHvacAutoPopulate(
           electricalDemand: getHvacEquipmentElectricalDemand({ kind: 'range-hood', coolingTons: 0, occupancy }),
           furnishingSourceId: item.sourceId,
           catalogSku: item.role.sku,
-        })
+        }
+        syncEquipment.push(hoodSpec)
         syncExistingHoods.push([hoodPos[0], hoodPos[2]])
         routeSyncedExhaust(hoodId, hoodPos, 'range-hood', roomLabel)
+        syncAuxObstacles.push(...plannedSpecsToObstacles([hoodSpec], [], []))
+        reservePlannedSpecsOnOccupancy(levelOccupancy, [hoodSpec], [], [])
       } else if (item.role.role === 'equipment') {
         const ek = item.role.equipmentKind
+        const spec = HVAC_EQUIPMENT_SPECS[ek]
         const eqId = nextSyncId('hvaceq')
-        const tons = item.role.coolingTons ?? (ek === 'range-hood' || ek === 'bath-exhaust-fan' ? 0 : 3)
+        const tons =
+          item.role.coolingTons ??
+          (ek === 'erv-ventilator' || ek === 'range-hood' || ek === 'bath-exhaust-fan' || ek === 'dehumidifier-whole-house'
+            ? 0
+            : 3)
+        const gasBtuh = spec.usesFuelGas ? 60000 : 0
+        const heatStripKw = ek === 'air-handler' ? 10 : 0
+        const isHeatPump =
+          ek === 'heat-pump-condenser' ||
+          ek === 'mini-split-outdoor' ||
+          ek === 'mini-split-indoor' ||
+          ek === 'rooftop-package-unit'
+        const heatingBtuh =
+          ek === 'ac-condenser'
+            ? 0
+            : ek === 'gas-furnace-80'
+              ? Math.round(gasBtuh * 0.8)
+              : ek === 'gas-furnace-96'
+                ? Math.round(gasBtuh * 0.96)
+                : ek === 'air-handler'
+                  ? Math.round(heatStripKw * 3412)
+                  : tons > 0
+                    ? Math.round(tons * 12000)
+                    : 0
+        const airflowCfm =
+          tons > 0
+            ? Math.round(tons * 400)
+            : ek === 'gas-furnace-80' || ek === 'gas-furnace-96' || ek === 'air-handler'
+              ? 1200
+              : ek === 'range-hood'
+                ? 250
+                : ek === 'bath-exhaust-fan'
+                  ? 80
+                  : 120
+        const needsPan =
+          !spec.isOutdoor && (ek === 'gas-furnace-80' || ek === 'air-handler' ? tons > 0 : spec.needsCondensate)
         const roomLabel =
-          containingRoom?.name ?? item.roomName ?? (HVAC_EQUIPMENT_SPECS[ek]?.isOutdoor ? 'Exterior Pad' : 'Mechanical')
-        syncEquipment.push({
+          containingRoom?.name ?? item.roomName ?? (spec.isOutdoor ? 'Exterior Pad' : 'Mechanical')
+        const syncedEqSpec: PlannedHvacEquipmentSpec = {
           id: eqId,
           name: `${item.role.label}${item.role.sku ? ` [${item.role.sku}]` : ''}`,
           equipmentKind: ek,
@@ -2380,20 +2490,27 @@ export function planHvacAutoPopulate(
           rotation: item.rotation,
           roomName: roomLabel,
           coolingTons: tons,
-          heatingBtuh: tons > 0 ? Math.round(tons * 12000) : 0,
-          gasBtuh: 0,
-          airflowCfm: ek === 'range-hood' ? 250 : ek === 'bath-exhaust-fan' ? 80 : 0,
+          heatingBtuh,
+          gasBtuh,
+          ...(ek === 'air-handler' ? { heatStripKw } : {}),
+          airflowCfm,
           seer2: tons > 0 ? 15.2 : 0,
-          hspf2: tons > 0 && ek === 'heat-pump-condenser' ? 7.5 : 0,
+          hspf2: tons > 0 && isHeatPump ? 7.5 : 0,
           refrigerant,
-          hasSecondaryDrainPan: false,
-          hasFloatSwitch: false,
+          hasSecondaryDrainPan: needsPan,
+          hasFloatSwitch: needsPan,
           hasDisconnectWithinSight: true,
-          electricalDemand: getHvacEquipmentElectricalDemand({ kind: ek, coolingTons: tons > 0 ? tons : 3, occupancy }),
+          electricalDemand: getHvacEquipmentElectricalDemand({
+            kind: ek,
+            coolingTons: tons,
+            heatStripKw,
+            occupancy,
+          }),
           furnishingSourceId: item.sourceId,
           catalogSku: item.role.sku,
           roughInOnly: true,
-        })
+        }
+        syncEquipment.push(syncedEqSpec)
 
         if (ek === 'range-hood' || ek === 'bath-exhaust-fan') {
           if (ek === 'range-hood') syncExistingHoods.push([item.position[0], item.position[2]])
@@ -2436,6 +2553,8 @@ export function planHvacAutoPopulate(
             showFramingClearances: true,
           })
         }
+        syncAuxObstacles.push(...plannedSpecsToObstacles([syncedEqSpec], [], []))
+        reservePlannedSpecsOnOccupancy(levelOccupancy, [syncedEqSpec], [], [])
       }
     }
 
@@ -4469,6 +4588,7 @@ export function planHvacAutoPopulate(
         }
       }
       const supplyTrunkId = nextDuctId()
+      const supplyTrunkIdx = ductRuns.length
       ductRuns.push({
         id: supplyTrunkId,
         name: `${zPrefix}${supplyTrunkSize.widthIn}"x${supplyTrunkSize.heightIn}" Main Supply Trunk (${zLoad.designTotalCfm} CFM)`,
@@ -4821,7 +4941,7 @@ export function planHvacAutoPopulate(
         }
       }
 
-      // Reconcile secondary supply trunk CFM/dimensions to actual tapped branches (or prune if unused)
+      // Reconcile primary & secondary supply trunk CFM/dimensions to actual tapped branches (or prune if unused)
       if (oppTrunkId && oppTrunkIdx >= 0 && ductRuns[oppTrunkIdx]?.id === oppTrunkId) {
         const tappedBranches = ductRuns.slice(ductStartIdx).filter((d) => d.sourceNodeId === oppTrunkId)
         if (tappedBranches.length === 0) {
@@ -4850,6 +4970,35 @@ export function planHvacAutoPopulate(
             airflowCfm: actualOppCfm,
             velocityFpm: recSize.velocityFpm,
             frictionRateInWgPer100Ft: recSize.frictionRateInWgPer100Ft,
+          }
+
+          if (supplyTrunkIdx >= 0 && ductRuns[supplyTrunkIdx]?.id === supplyTrunkId) {
+            const primaryBranches = ductRuns.slice(ductStartIdx).filter((d) => d.sourceNodeId === supplyTrunkId)
+            const rawPrimarySum =
+              primaryBranches.length > 0
+                ? primaryBranches.reduce((sum, b) => sum + b.airflowCfm, 0)
+                : zLoad.designTotalCfm - actualOppCfm
+            const actualPrimaryCfm = Math.max(100, Math.round(rawPrimarySum))
+            const priSize = sizeDuctForCfm({
+              cfm: actualPrimaryCfm,
+              shape: 'rectangular',
+              material: 'galvanized-sheet',
+              isTrunk: true,
+              isReturn: false,
+              occupancy,
+              maxHeightIn: occupancy === 'commercial' ? 12 : 8,
+            })
+            const priRun = ductRuns[supplyTrunkIdx]!
+            ductRuns[supplyTrunkIdx] = {
+              ...priRun,
+              name: `${zPrefix}${priSize.widthIn}"x${priSize.heightIn}" Main Supply Trunk (${actualPrimaryCfm} CFM)`,
+              width: priSize.widthIn,
+              height: priSize.heightIn,
+              diameter: priSize.diameterIn,
+              airflowCfm: actualPrimaryCfm,
+              velocityFpm: priSize.velocityFpm,
+              frictionRateInWgPer100Ft: priSize.frictionRateInWgPer100Ft,
+            }
           }
         }
       }
@@ -5275,21 +5424,7 @@ export function planHvacAutoPopulate(
   const mechRoom = primaryErvContext!.mechRoom
   const plenumY = primaryErvContext!.plenumY
   const atticLevelObstacles = obstacles.filter((o) => o.box.maxY >= atticPlatformY - 0.05)
-
-  // Helper to clamp exterior wall penetration height strictly below roof rafters or upper-story floor slab (VIS-01 / HVA-BUG-03 / R2-HVC-03 / R6-BUG-01)
-  const clampExteriorExitY = (wx: number, wz: number, desiredY: number, halfSpan: number): number => {
-    const soffitExitY = round2(Math.min(levelH - Math.max(0.18, halfSpan + 0.08), desiredY))
-    if (!roofEnvelope.hasRoofAbove || (!useTrueAtticPlenum && (plenumLocation === 'attic' || plenumLocation === 'conditioned-soffit'))) {
-      return soffitExitY
-    }
-    const roofForClamp = atticRoof ?? overheadRoof
-    if (!roofForClamp) return desiredY
-    const wallX = clampToSpan(wx, bounds.minX, bounds.maxX)
-    const wallZ = clampToSpan(wz, bounds.minZ, bounds.maxZ)
-    const roofCap = roofForClamp.roofYAt(wallX, wallZ) - halfSpan - 0.1
-    if (roofCap <= levelH + 0.05) return soffitExitY
-    return round2(Math.min(desiredY, roofCap))
-  }
+  const auxObstacles: HvacObstacle[] = [...obstacles, ...priorZoneObstacles]
 
   // 4. Optional ASHRAE 62.2 ERV Fresh-Air Ventilator & Duct
   if (includeErv) {
@@ -5304,8 +5439,7 @@ export function planHvacAutoPopulate(
     const ervHalfSpan = Math.max(0.08, (ervDuct.diameterIn * 0.0254) / 2)
     const ervMaxY = maxPlenumYFor(ervHalfSpan)
     const ervObstacles: HvacObstacle[] = [
-      ...obstacles,
-      ...priorZoneObstacles,
+      ...auxObstacles,
       {
         id: indoorId,
         nodeId: indoorId,
@@ -5621,7 +5755,8 @@ export function planHvacAutoPopulate(
       neckSizeIn: 6,
       throwFt: 0,
     })
-    ductRuns.push({
+    const ervEqSpec = equipment[equipment.length - 1]!
+    const ervDuctSpec: PlannedHvacDuctRunSpec = {
       id: nextDuctId(),
       name: `${ervDuct.diameterIn}" ERV Fresh-Air Duct (${ventilation.continuousFreshAirCfm} CFM)`,
       system: 'fresh-air-erv',
@@ -5638,7 +5773,10 @@ export function planHvacAutoPopulate(
       sourceNodeId: intakeId,
       targetNodeId: ervId,
       showFramingClearances: true,
-    })
+    }
+    ductRuns.push(ervDuctSpec)
+    auxObstacles.push(...plannedSpecsToObstacles([ervEqSpec], [], [ervDuctSpec]))
+    reservePlannedSpecsOnOccupancy(levelOccupancy, [ervEqSpec], [], [ervDuctSpec])
   }
 
   // 5. Optional Bath & Kitchen Spot Exhaust Fans + Rigid Exterior Ducts (IMC 403.3 / 501.3)
@@ -5675,14 +5813,25 @@ export function planHvacAutoPopulate(
           y0: fanY,
           y1: exPlenumY,
           clashSpan: exHalfSpan,
-          obstacles,
+          obstacles: auxObstacles,
           bounds,
           minFloorClearanceM: 0.35,
           insidePolygon: room.polygon,
+          roofConstraint: overheadRoof
+            ? {
+                roof: overheadRoof,
+                requiredTopY: round2(
+                  Math.max(fanY + 0.18, exCappedBelowSlab ? fanY + 0.18 : exPlenumY + exHalfSpan) + 0.12,
+                ),
+                preferRidgeWeight: 0,
+                footprintHalfW: exHalfSpan,
+                footprintHalfD: exHalfSpan,
+              }
+            : undefined,
         })
         const [fanX, fanZ] = fanRes.spot
         const fanPos: Vec3 = [fanX, fanY, fanZ]
-        equipment.push({
+        const bathFanSpec: PlannedHvacEquipmentSpec = {
           id: fanId,
           name: `${room.name} Exhaust Fan (80 CFM)`,
           equipmentKind: 'bath-exhaust-fan',
@@ -5701,14 +5850,15 @@ export function planHvacAutoPopulate(
           hasDisconnectWithinSight: true,
           heightM: 0.18,
           electricalDemand: getHvacEquipmentElectricalDemand({ kind: 'bath-exhaust-fan', occupancy }),
-        })
+        }
+        equipment.push(bathFanSpec)
         const bathTargets = buildHeaderSafeExteriorExhaustTargets({
           origin: [fanX, fanZ],
           desiredExitY: exPlenumY,
           ductHalfSpan: exHalfSpan,
           walls,
           rawRooms,
-          obstacles,
+          obstacles: auxObstacles,
           openingPrisms: levelOpeningPrisms,
           bounds,
           indoorBounds,
@@ -5726,7 +5876,7 @@ export function planHvacAutoPopulate(
           plenumY: exPlenumY,
           maxPlenumY: exRouteMaxY,
           ductHalfSpan: exHalfSpan,
-          obstacles,
+          obstacles: auxObstacles,
           openingPrisms: levelOpeningPrisms,
           indoorBounds,
           roofEnvelope: overheadRoof,
@@ -5735,7 +5885,7 @@ export function planHvacAutoPopulate(
           cavityContext,
           plenumLocation,
         })
-        ductRuns.push({
+        const bathDuctSpec: PlannedHvacDuctRunSpec = {
           id: nextDuctId(),
           name: `${exSized.diameterIn}" Bath Exhaust Duct (${room.name})`,
           system: 'exhaust-duct',
@@ -5751,7 +5901,10 @@ export function planHvacAutoPopulate(
           insulationR: effectiveDuctR(exRoute.path),
           sourceNodeId: fanId,
           showFramingClearances: true,
-        })
+        }
+        ductRuns.push(bathDuctSpec)
+        auxObstacles.push(...plannedSpecsToObstacles([bathFanSpec], [], [bathDuctSpec]))
+        reservePlannedSpecsOnOccupancy(levelOccupancy, [bathFanSpec], [], [bathDuctSpec])
       } else if (roomHasKitchenZone(room)) {
         const hoodId = nextEqId()
         const hoodCfm = Math.max(250, ventilation.kitchenExhaustCfm)
@@ -5838,21 +5991,41 @@ export function planHvacAutoPopulate(
               }
             }
           }
+          const returnKeepoutPolys = roomReturns.map((rt) => {
+            const pts: Array<[number, number]> = []
+            const r = 3.14
+            for (let k = 0; k < 16; k++) {
+              const ang = (k * Math.PI * 2) / 16
+              pts.push([round2(rt.position[0] + Math.cos(ang) * r), round2(rt.position[2] + Math.sin(ang) * r)])
+            }
+            return pts
+          })
           const hoodRes = findClearSpotForRiser({
             baseX: seedHoodX,
             baseZ: seedHoodZ,
             y0: round2(hoodY + 0.25),
             y1: hoodPlenumY,
             clashSpan: hoodHalfSpan,
-            obstacles,
+            obstacles: auxObstacles,
             bounds,
             minFloorClearanceM: 0.35,
             insidePolygon: room.polygon,
+            excludePolygons: returnKeepoutPolys.length > 0 ? returnKeepoutPolys : undefined,
+            roofConstraint:
+              overheadRoof && !hoodCappedBelowSlab
+                ? {
+                    roof: overheadRoof,
+                    requiredTopY: round2(hoodPlenumY + hoodHalfSpan + 0.12),
+                    preferRidgeWeight: 0,
+                    footprintHalfW: hoodHalfSpan,
+                    footprintHalfD: hoodHalfSpan,
+                  }
+                : undefined,
           })
           ;[hoodX, hoodZ] = hoodRes.spot
         }
         const hoodPos: Vec3 = [hoodX, placedHood ? placedHood.position[1] : hoodY, hoodZ]
-        equipment.push({
+        const hoodEqSpec: PlannedHvacEquipmentSpec = {
           id: hoodId,
           name: placedHood
             ? `${placedHood.role.label}${placedHood.role.sku ? ` [${placedHood.role.sku}]` : ''} (${hoodCfm} CFM)`
@@ -5886,7 +6059,8 @@ export function planHvacAutoPopulate(
                   catalogSku: placedRange.role.sku,
                 }
               : {}),
-        })
+        }
+        equipment.push(hoodEqSpec)
         const hoodFrom: Vec3 = [hoodPos[0], round2(hoodPos[1] + 0.25), hoodPos[2]]
         const hoodTargets = buildHeaderSafeExteriorExhaustTargets({
           origin: [hoodX, hoodZ],
@@ -5894,7 +6068,7 @@ export function planHvacAutoPopulate(
           ductHalfSpan: hoodHalfSpan,
           walls,
           rawRooms,
-          obstacles,
+          obstacles: auxObstacles,
           openingPrisms: levelOpeningPrisms,
           bounds,
           indoorBounds,
@@ -5912,7 +6086,7 @@ export function planHvacAutoPopulate(
           plenumY: hoodPlenumY,
           maxPlenumY: hoodRouteMaxY,
           ductHalfSpan: hoodHalfSpan,
-          obstacles,
+          obstacles: auxObstacles,
           openingPrisms: levelOpeningPrisms,
           indoorBounds,
           roofEnvelope: overheadRoof,
@@ -5921,7 +6095,7 @@ export function planHvacAutoPopulate(
           cavityContext,
           plenumLocation,
         })
-        ductRuns.push({
+        const hoodDuctSpec: PlannedHvacDuctRunSpec = {
           id: nextDuctId(),
           name: `${hoodDiam}" Rigid Kitchen Range Hood Exhaust (IMC 505.4)`,
           system: 'exhaust-duct',
@@ -5937,7 +6111,10 @@ export function planHvacAutoPopulate(
           insulationR: effectiveDuctR(hoodRoute.path),
           sourceNodeId: hoodId,
           showFramingClearances: true,
-        })
+        }
+        ductRuns.push(hoodDuctSpec)
+        auxObstacles.push(...plannedSpecsToObstacles([hoodEqSpec], [], [hoodDuctSpec]))
+        reservePlannedSpecsOnOccupancy(levelOccupancy, [hoodEqSpec], [], [hoodDuctSpec])
       }
     }
   }

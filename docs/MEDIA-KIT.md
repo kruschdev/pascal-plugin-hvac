@@ -26,7 +26,7 @@ Ready-to-share narrated video, high-resolution screenshots, 42-model 3D CAD cont
 - **3D CAD Library**: 42 exported binary `.glb` models + 42 studio thumbnails across 6 categories (Heat Pumps & Furnaces, Plenums & Zone Damper Manifolds, Registers & Smart Controls, Duct Fittings & Transitions, Lineset/Condensate Accessories, and 3D Air Handler Cutaway Assemblies)
 - **Live Editor Equipment & Controls**: 26 live placeable kinds (`12` `hvac:equipment`, `4` `hvac:plenum`, `10` `hvac:terminal`) plus `8` color-coded `hvac:duct-run` systems with live layer toggles, 2D floorplan symbols, interactive 3D Air Handler Cutaway, IMC/IECC audit, and contractor-priced BOM + IECC envelope insulation takeoff
 - **4-Trade MEP Coordination (Priority #3)**: Reads `structural:assembly` and `bones:framing` for wall openings and dropped-soffit chases (`IRC R502.8 / R602.6 / R302.11`), routes cleanly around Priority #1 Structural beams/columns and Priority #2 Plumbing DWV/stacks, respects `NEC 110.26(E)` electrical panel space, publishes `gasBtuh` for Plumbing IFGC gas mains, and publishes standardized `electricalDemand` (`NEC Art. 440 / 424`) for automatic breaker handoff in `@kruschdev/pascal-plugin-electrical`
-- **Verification**: 139/139 deterministic IMC, ACCA Manual J/D/S, ASHRAE 62.1/62.2/90.1, IECC, placed grate interop, garage air-separation (`IMC 601.5 / IRC R302.5.2`), cross-trade 4-MEPS coordination, CAD, and boundary tests (`2,006` assertions), `tsc --noEmit` clean, 5/5 entrypoint boundary gates, compiled Node 22 ESM + Bun `dist/` build
+- **Verification**: 160/160 deterministic IMC, ACCA Manual J/D/S, ASHRAE 62.1/62.2/90.1, IECC, placed grate interop, garage air-separation (`IMC 601.5 / IRC R302.5.2`), cross-trade 4-MEPS coordination, CAD, and boundary tests (`2,240` assertions), `tsc --noEmit` clean, 5/5 entrypoint boundary gates, compiled Node 22 ESM + Bun `dist/` build
 
 ## Ready-to-Post Copy
 
@@ -78,7 +78,7 @@ registerEditorHostView(hvacScheduleView)
 registerPluginChatExtension(hvacChatExtension)
 ```
 
-Or clone and run the full deterministic check suite locally (`139/139` tests, `2,006` assertions, typecheck, 5/5 entry boundary gates, and compiled `dist/` build):
+Or clone and run the full deterministic check suite locally (`160/160` tests, `2,240` assertions, typecheck, 5/5 entry boundary gates, and compiled `dist/` build):
 
 ```bash
 git clone https://github.com/kruschdev/pascal-plugin-hvac.git
@@ -157,7 +157,7 @@ I built an open-source MIT HVAC plugin (`@kruschdev/pascal-plugin-hvac`) for Pas
 
 Given a Pascal floorplan, it computes deterministic room-by-room ACCA Manual J loads across all 14 ASHRAE climate zones, sizes Manual D equal-friction ducts (Huebscher equivalent diameter + quiet velocity caps) and Manual S equipment/R-454B linesets, routes 3D supply, return, ERV, exhaust, refrigerant lineset, and sloped condensate runs while yielding around higher-priority Structural and Plumbing obstacles, renders an interactive 3D Air Handler and Joist-Bay Cutaway inside Pascal's split pane, and produces a live 6-tab schedule, IMC/IECC compliance audit, cross-trade NEC Art. 440 electrical breaker handoff, and contractor-priced BOM with IECC envelope insulation.
 
-It also ships 42 clean-room procedural Three.js `.glb` HVAC CAD models plus 8 pure Zod agent tools with zero React or Three.js dependencies.
+It also ships 42 clean-room procedural Three.js `.glb` HVAC CAD models plus 9 pure Zod agent tools with zero React or Three.js dependencies.
 
 Repo: https://github.com/kruschdev/pascal-plugin-hvac
 

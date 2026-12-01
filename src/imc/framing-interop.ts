@@ -331,7 +331,7 @@ export type HvacFramingContext = {
   source: 'structural' | 'bones' | 'default'
   studSpacingIn: 12 | 16 | 24
   joistDepthIn: number
-  floorSystem: 'dimensional' | 'tji-ijoist' | 'open-web-truss'
+  floorSystem: 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade'
   wallRules: ReadonlyMap<string, { construction: string; spacingIn: 12 | 16 | 24; isLoadBearing: boolean }>
 }
 
@@ -373,35 +373,61 @@ export function extractHvacFramingContext(
 
   const studSpacingIn: 12 | 16 | 24 =
     framingNode?.studSpacingIn === 12 ? 12 : framingNode?.studSpacingIn === 24 ? 24 : 16
-  const floorSystem: 'dimensional' | 'tji-ijoist' | 'open-web-truss' =
-    structuralNode?.floorSystem === 'open-web-truss'
+  const rawFloorSystem = structuralNode?.floorSystem ?? bonesNode?.floorSystem
+  const floorSystem: 'dimensional' | 'tji-ijoist' | 'open-web-truss' | 'slab-on-grade' =
+    rawFloorSystem === 'open-web-truss'
       ? 'open-web-truss'
-      : structuralNode?.floorSystem === 'tji-ijoist'
+      : rawFloorSystem === 'tji-ijoist'
         ? 'tji-ijoist'
-        : 'dimensional'
-  const joistDepthIn =
+        : rawFloorSystem === 'slab-on-grade'
+          ? 'slab-on-grade'
+          : 'dimensional'
+  const rawJoistDepth =
     typeof structuralNode?.joistDepthIn === 'number'
       ? structuralNode.joistDepthIn
-      : floorSystem === 'open-web-truss'
-        ? 16
-        : floorSystem === 'tji-ijoist'
-          ? 11.875
-          : 9.25
+      : typeof bonesNode?.joistDepthIn === 'number'
+        ? bonesNode.joistDepthIn
+        : undefined
+  const joistDepthIn =
+    rawJoistDepth !== undefined
+      ? rawJoistDepth
+      : floorSystem === 'slab-on-grade'
+        ? 0
+        : floorSystem === 'open-web-truss'
+          ? 16
+          : floorSystem === 'tji-ijoist'
+            ? 11.875
+            : 9.25
 
   const wallRules = new Map<string, { construction: string; spacingIn: 12 | 16 | 24; isLoadBearing: boolean }>()
-  const rawOverrides = framingNode?.wallOverrides
-  if (rawOverrides && typeof rawOverrides === 'object') {
+  const applyWallOverrides = (rawOverrides: unknown, fallbackSpacing: 12 | 16 | 24) => {
+    if (!rawOverrides || typeof rawOverrides !== 'object') return
     for (const [wallId, rawRule] of Object.entries(rawOverrides as Record<string, unknown>)) {
       if (!rawRule || typeof rawRule !== 'object') continue
       const r = rawRule as Record<string, unknown>
+      const prev = wallRules.get(wallId)
       const rawSpacing = r.studSpacingIn ?? r.spacingIn
-      wallRules.set(wallId, {
-        construction: typeof r.construction === 'string' ? r.construction : 'framed',
-        spacingIn: rawSpacing === 12 ? 12 : rawSpacing === 16 ? 16 : rawSpacing === 24 ? 24 : studSpacingIn,
-        isLoadBearing: Boolean(r.isLoadBearing || r.isShearWall || r.construction === 'shear-wall'),
-      })
+      const spacingIn: 12 | 16 | 24 =
+        rawSpacing === 12
+          ? 12
+          : rawSpacing === 16
+            ? 16
+            : rawSpacing === 24
+              ? 24
+              : (prev?.spacingIn ?? fallbackSpacing)
+      const construction =
+        typeof r.construction === 'string' ? r.construction : (prev?.construction ?? 'framed')
+      const hasExplicitBearing = 'isLoadBearing' in r || 'isShearWall' in r || r.construction === 'shear-wall'
+      const isLoadBearing = hasExplicitBearing
+        ? Boolean(r.isLoadBearing || r.isShearWall || r.construction === 'shear-wall')
+        : (prev?.isLoadBearing ?? false)
+      wallRules.set(wallId, { construction, spacingIn, isLoadBearing })
     }
   }
+  const bonesSpacingIn: 12 | 16 | 24 =
+    bonesNode?.studSpacingIn === 12 ? 12 : bonesNode?.studSpacingIn === 24 ? 24 : 16
+  applyWallOverrides(bonesNode?.wallOverrides, bonesSpacingIn)
+  applyWallOverrides(structuralNode?.wallOverrides, studSpacingIn)
 
   const ctx: HvacFramingContext = {
     framingPresent: Boolean(framingNode),
@@ -480,24 +506,35 @@ export function computeDuctFramingClearances(params: {
     // Check floor/ceiling joist bay clearance for horizontal trunks below floor (y < 0)
     const midY = (a[1] + b[1]) / 2
     if (Math.hypot(dx, dz) > 0.6 && midY < -0.02 && midY > -0.6) {
-      const maxJoistHoleIn = floorSystem === 'open-web-truss' ? joistDepthIn - 4.0 : joistDepthIn / 3
-      const fitsInJoistWeb = ductHIn <= maxJoistHoleIn
+      const maxJoistHoleIn =
+        floorSystem === 'slab-on-grade'
+          ? 0
+          : floorSystem === 'open-web-truss'
+            ? joistDepthIn - 4.0
+            : joistDepthIn / 3
+      const fitsInJoistWeb = floorSystem !== 'slab-on-grade' && ductHIn <= maxJoistHoleIn
       if (!fitsInJoistWeb && ductHIn >= 6) {
         const horizLen = Math.hypot(dx, dz) || 1
         out.push({
           id: `${ductRunId}_clr_${seq++}`,
           ductRunId,
           memberKind: 'dropped-soffit',
-          memberLabel: `Under-Joist Chase / Dropped Soffit (${floorSystem})`,
+          memberLabel:
+            floorSystem === 'slab-on-grade'
+              ? 'Sub-Slab Trench / Encased Duct (slab-on-grade)'
+              : `Under-Joist Chase / Dropped Soffit (${floorSystem})`,
           position: [(a[0] + b[0]) / 2, midY, (a[2] + b[2]) / 2],
           ductDirection: dir,
           wallNormal: [dx / horizLen, dz / horizLen],
           openingWidthIn: Math.ceil(ductWIn + 2),
           openingHeightIn: Math.ceil(ductHIn + 2),
-          codeCompliant: true,
+          codeCompliant: floorSystem !== 'slab-on-grade',
           needsSoffitOrChase: true,
-          codeRef: 'IRC R502.8 / IMC 603',
-          note: `${ductWIn}"x${ductHIn}" trunk runs below ${joistDepthIn}" ${floorSystem} joists (never notch/bore > 1/3 joist depth); enclose in drywall soffit if finished ceiling.`,
+          codeRef: floorSystem === 'slab-on-grade' ? 'IMC 603.8 / IRC M1601.1.2' : 'IRC R502.8 / IMC 603',
+          note:
+            floorSystem === 'slab-on-grade'
+              ? `${ductWIn}"x${ductHIn}" duct runs below slab-on-grade floor; requires IMC 603.8 concrete encasement / vapor barrier or overhead soffit reroute.`
+              : `${ductWIn}"x${ductHIn}" trunk runs below ${joistDepthIn}" ${floorSystem} joists (never notch/bore > 1/3 joist depth); enclose in drywall soffit if finished ceiling.`,
         })
       }
     }

@@ -196,6 +196,14 @@ export function buildDuctRunCad(params: {
   let jointGeo: SphereGeometry | BoxGeometry | null = null
   const rotMat = new Matrix4()
 
+  type ParsedSeg = {
+    a: Vector3
+    b: Vector3
+    len: number
+    dir: Vector3
+    isVertical: boolean
+  }
+  const validSegs: ParsedSeg[] = []
   for (let i = 1; i < path.length; i++) {
     const pa = path[i - 1]!
     const pb = path[i]!
@@ -214,38 +222,85 @@ export function buildDuctRunCad(params: {
     const delta = new Vector3().subVectors(b, a)
     const len = delta.length()
     if (!Number.isFinite(len) || len < 0.01) continue
+    const dir = delta.multiplyScalar(1 / len)
+    validSegs.push({ a, b, len, dir, isVertical: Math.abs(dir.y) >= 0.99 })
+  }
 
-    const dir = delta.clone().normalize()
+  const resolveSegDirH = (idx: number): Vector3 => {
+    const cur = validSegs[idx]!
+    if (!cur.isVertical) {
+      const hLen = Math.hypot(cur.dir.x, cur.dir.z)
+      if (hLen > 1e-5) return new Vector3(cur.dir.x / hLen, 0, cur.dir.z / hLen)
+    }
+    for (let offset = 1; offset < validSegs.length; offset++) {
+      const prev = idx - offset >= 0 ? validSegs[idx - offset] : undefined
+      if (prev && !prev.isVertical) {
+        const hLen = Math.hypot(prev.dir.x, prev.dir.z)
+        if (hLen > 1e-5) return new Vector3(prev.dir.x / hLen, 0, prev.dir.z / hLen)
+      }
+      const next = idx + offset < validSegs.length ? validSegs[idx + offset] : undefined
+      if (next && !next.isVertical) {
+        const hLen = Math.hypot(next.dir.x, next.dir.z)
+        if (hLen > 1e-5) return new Vector3(next.dir.x / hLen, 0, next.dir.z / hLen)
+      }
+    }
+    return new Vector3(0, 0, 1)
+  }
+
+  const segFrames = validSegs.map((s, idx) => {
+    const dirH = resolveSegDirH(idx)
+    const rawBasisX = new Vector3().crossVectors(UP, dirH).normalize()
+    const basisZ = new Vector3().crossVectors(rawBasisX, s.dir).normalize()
+    const basisX = new Vector3().crossVectors(s.dir, basisZ).normalize()
+    return { ...s, dirH, basisX, basisZ }
+  })
+
+  for (let s = 0; s < segFrames.length; s++) {
+    const cur = segFrames[s]!
     const quat = new Quaternion()
-    if (shape === 'rectangular' && Math.abs(dir.y) < 0.99) {
-      // Right-handed orthonormal basis (det = +1): local X (wM) horizontal, local Y along dir, local Z (hM) upright
-      const basisX = new Vector3().crossVectors(UP, dir).normalize()
-      const basisZ = new Vector3().crossVectors(basisX, dir).normalize()
-      rotMat.makeBasis(basisX, dir, basisZ)
+    if (shape === 'rectangular') {
+      // Right-handed orthonormal basis (det = +1): local X (wM) stays aligned with UP × dirH across vertical elbows
+      rotMat.makeBasis(cur.basisX, cur.dir, cur.basisZ)
       quat.setFromRotationMatrix(rotMat)
-    } else if (dir.y <= -0.99) {
+    } else if (cur.dir.y <= -0.99) {
       quat.setFromAxisAngle(new Vector3(1, 0, 0), Math.PI)
     } else {
-      quat.setFromUnitVectors(UP, dir)
+      quat.setFromUnitVectors(UP, cur.dir)
     }
-    const mid = new Vector3().addVectors(a, b).multiplyScalar(0.5)
+    const mid = new Vector3().addVectors(cur.a, cur.b).multiplyScalar(0.5)
 
     const seg = new Mesh(unitSegGeo, mat)
     seg.position.copy(mid)
     seg.quaternion.copy(quat)
-    seg.scale.set(1, len, 1)
+    seg.scale.set(1, cur.len, 1)
     seg.castShadow = true
     seg.receiveShadow = true
     g.add(seg)
 
-    if (i < path.length - 1) {
-      jointGeo ??=
-        shape === 'rectangular'
-          ? new BoxGeometry(wM * 1.04, hM * 1.04, wM * 1.04)
-          : new SphereGeometry(rM * 1.08, 12, 10)
-      const joint = new Mesh(jointGeo, mat)
-      joint.position.copy(b)
-      g.add(joint)
+    const next = s < segFrames.length - 1 ? segFrames[s + 1] : undefined
+    if (next && cur.b.distanceToSquared(next.a) <= 1e-4) {
+      if (shape === 'rectangular') {
+        jointGeo ??= new BoxGeometry(1, 1, 1)
+        const joint = new Mesh(jointGeo, mat)
+        joint.position.copy(cur.b)
+        const ref = cur.isVertical ? cur : next.isVertical ? next : cur
+        rotMat.makeBasis(ref.basisX, UP, ref.dirH)
+        joint.quaternion.setFromRotationMatrix(rotMat)
+        if (cur.isVertical || next.isVertical) {
+          const samePlane = Math.abs(cur.basisX.dot(next.basisX)) >= 0.98
+          const spanX = (samePlane ? wM : Math.max(wM, hM)) * 1.04
+          const spanZ = (samePlane ? hM : Math.max(wM, hM)) * 1.04
+          joint.scale.set(spanX, hM * 1.04, spanZ)
+        } else {
+          joint.scale.set(wM * 1.04, hM * 1.04, wM * 1.04)
+        }
+        g.add(joint)
+      } else {
+        jointGeo ??= new SphereGeometry(rM * 1.08, 12, 10)
+        const joint = new Mesh(jointGeo, mat)
+        joint.position.copy(cur.b)
+        g.add(joint)
+      }
     }
   }
 

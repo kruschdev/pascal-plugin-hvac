@@ -146,13 +146,11 @@ export function buildHvacDuctRunGeometry(node: HvacDuctRunNode, ctx: GeometryCon
   if (node.xrayDuct) {
     const meta = hvacSystemColorMeta(node.system as HvacDuctSystem)
     const emissiveHex = Number.parseInt(meta.hex.replace(/^#/, ''), 16)
-    group.traverse((obj) => {
-      if (!(obj instanceof Mesh)) return
-      obj.renderOrder = 28
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
-      const cloned = mats.map((m) => {
-        if (!(m instanceof MeshStandardMaterial)) return m
-        const next = m.clone()
+    const clonedBySource = new Map<MeshStandardMaterial, MeshStandardMaterial>()
+    const cloneForXray = (m: MeshStandardMaterial): MeshStandardMaterial => {
+      let next = clonedBySource.get(m)
+      if (!next) {
+        next = m.clone()
         next.depthTest = false
         next.depthWrite = false
         next.transparent = true
@@ -162,10 +160,22 @@ export function buildHvacDuctRunGeometry(node: HvacDuctRunNode, ctx: GeometryCon
           next.emissiveIntensity = 0.22
         }
         next.needsUpdate = true
-        return next
-      })
-      obj.material = Array.isArray(obj.material) ? cloned : cloned[0]!
+        clonedBySource.set(m, next)
+      }
+      return next
+    }
+    group.traverse((obj) => {
+      if (!(obj instanceof Mesh)) return
+      obj.renderOrder = 28
+      if (Array.isArray(obj.material)) {
+        obj.material = obj.material.map((m) => (m instanceof MeshStandardMaterial ? cloneForXray(m) : m))
+      } else if (obj.material instanceof MeshStandardMaterial) {
+        obj.material = cloneForXray(obj.material)
+      }
     })
+    for (const orig of clonedBySource.keys()) {
+      orig.dispose()
+    }
   }
 
   return group

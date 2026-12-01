@@ -309,7 +309,8 @@ export function buildHvacBom(
 }
 
 function csvEscape(v: string | number): string {
-  const s = String(v)
+  const raw = String(v)
+  const s = typeof v === 'string' && /^[=+\-@\t]/.test(raw) ? `'${raw}` : raw
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 

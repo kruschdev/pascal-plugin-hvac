@@ -69,7 +69,7 @@ if (cadHits.length > 0) {
 
 const agentToolsHits = await checkForbidden(
   agentToolsEntry,
-  /^(three|react|react-dom|@pascal-app\/viewer|@pascal-app\/editor|next)(\/|$)/,
+  /^(?:(?:three|react|react-dom|@pascal-app\/viewer|@pascal-app\/editor|next)(?:\/|$)|node:|bun:)/,
 )
 if (agentToolsHits.length > 0) {
   console.error(`./agent-tools (${agentToolsEntry}) violates Zod-only contract purity:`)
@@ -79,7 +79,7 @@ if (agentToolsHits.length > 0) {
 
 const agentOperationsHits = await checkForbidden(
   agentOperationsEntry,
-  /^(three|react|react-dom|@pascal-app\/viewer|@pascal-app\/editor|next)(\/|$)/,
+  /^(?:(?:three|react|react-dom|@pascal-app\/viewer|@pascal-app\/editor|next)(?:\/|$)|node:|bun:)/,
 )
 if (agentOperationsHits.length > 0) {
   console.error(`./agent-operations (${agentOperationsEntry}) violates headless MCP/runtime purity:`)
@@ -89,7 +89,7 @@ if (agentOperationsHits.length > 0) {
 
 const imcHits = await checkForbidden(
   imcEntry,
-  /^(three|react|react-dom|@pascal-app\/|next)(\/|$)/,
+  /^(?:(?:three|react|react-dom|next)(?:\/|$)|@pascal-app\/|node:|bun:)/,
 )
 if (imcHits.length > 0) {
   console.error(`./imc (${imcEntry}) must remain pure framework-free TypeScript:`)

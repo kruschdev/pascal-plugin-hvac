@@ -64,6 +64,7 @@ export const HvacEquipmentNode = BaseNode.extend({
   coolingTons: z.number().min(0).max(30).default(3),
   heatingBtuh: z.number().min(0).max(500000).default(36000),
   gasBtuh: z.number().min(0).max(500000).default(0),
+  heatStripKw: z.number().min(0).max(30).optional(),
   airflowCfm: z.number().min(0).max(15000).default(1200),
   seer2: z.number().min(0).max(35).default(15.2),
   hspf2: z.number().min(0).max(18).default(7.5),

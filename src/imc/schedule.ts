@@ -32,6 +32,7 @@ import {
   type CodeEdition,
   type DuctMaterial,
   type DuctShape,
+  HVAC_EQUIPMENT_SPECS,
   type HvacDuctSystem,
   type HvacEquipmentKind,
   type HvacSystemType,
@@ -382,13 +383,19 @@ export function buildHvacSchedule(
   }
 
   const manualJ = calculateManualJLoad({
-    rooms: rooms.map((r) => ({
-      id: r.id,
-      name: r.name,
-      category: r.category,
-      areaSqft: r.areaSqft,
-      ceilingHeightFt: round2(levelH * METERS_TO_FEET),
-    })),
+    rooms: rooms.map((r) => {
+      const roomNode = nodes[r.id]
+      const roomLevelH = roomNode
+        ? resolveLevelHeightM(nodes, resolveNodeLevelId(nodes, roomNode))
+        : levelH
+      return {
+        id: r.id,
+        name: r.name,
+        category: r.category,
+        areaSqft: r.areaSqft,
+        ceilingHeightFt: round2(roomLevelH * METERS_TO_FEET),
+      }
+    }),
     climateZone,
     occupancy,
   })
@@ -495,8 +502,15 @@ export function buildHvacSchedule(
   for (const n of all) {
     if (n.type === 'hvac:equipment') {
       equipmentCount += 1
-      if (typeof n.gasBtuh === 'number' && Number.isFinite(n.gasBtuh) && n.gasBtuh > 0) totalFurnaceGasBtuh += n.gasBtuh
       const k = String(n.equipmentKind ?? '')
+      if (
+        HVAC_EQUIPMENT_SPECS[k as HvacEquipmentKind]?.usesFuelGas !== false &&
+        typeof n.gasBtuh === 'number' &&
+        Number.isFinite(n.gasBtuh) &&
+        n.gasBtuh > 0
+      ) {
+        totalFurnaceGasBtuh += n.gasBtuh
+      }
       if (
         (k === 'heat-pump-condenser' || k === 'ac-condenser' || k === 'rooftop-package-unit' || k === 'mini-split-outdoor') &&
         typeof n.coolingTons === 'number' &&
@@ -589,7 +603,8 @@ export function buildHvacSchedule(
 }
 
 function csvEscape(v: string | number): string {
-  const s = String(v)
+  const raw = String(v)
+  const s = typeof v === 'string' && /^[=+\-@\t]/.test(raw) ? `'${raw}` : raw
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 

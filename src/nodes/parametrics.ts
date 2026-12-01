@@ -3,6 +3,8 @@
  */
 
 import type { ParametricDescriptor } from '@pascal-app/core'
+import { getHvacEquipmentElectricalDemand } from '../imc/framing-interop'
+import type { HvacEquipmentKind, OccupancyType } from '../imc/tables'
 import { HvacEquipmentKindEnum, type HvacEquipmentNode, RefrigerantTypeEnum } from './equipment'
 import { HvacPlenumKindEnum, type HvacPlenumNode } from './plenum'
 import { HvacTerminalKindEnum, type HvacTerminalNode } from './terminal'
@@ -17,6 +19,7 @@ export const hvacEquipmentParametrics: ParametricDescriptor<HvacEquipmentNode> =
         { key: 'coolingTons', kind: 'number', unit: 'tons', min: 0, max: 30, step: 0.5 },
         { key: 'heatingBtuh', kind: 'number', unit: 'BTU/h', min: 0, max: 500000, step: 6000 },
         { key: 'gasBtuh', kind: 'number', unit: 'BTU/h', min: 0, max: 500000, step: 10000 },
+        { key: 'heatStripKw', kind: 'number', label: 'Aux Heat Strip', unit: 'kW', min: 0, max: 30, step: 2.5 },
         { key: 'airflowCfm', kind: 'number', unit: 'CFM', min: 0, max: 15000, step: 50 },
         { key: 'refrigerant', kind: 'enum', options: [...RefrigerantTypeEnum.options] },
       ],
@@ -30,6 +33,47 @@ export const hvacEquipmentParametrics: ParametricDescriptor<HvacEquipmentNode> =
       ],
     },
   ],
+  derive: (next, patch, previous) => {
+    const patchRec = patch as Record<string, unknown>
+    if (!('equipmentKind' in patchRec || 'coolingTons' in patchRec || 'heatStripKw' in patchRec)) {
+      return {}
+    }
+    const prevDemand = previous?.electricalDemand ?? next.electricalDemand
+    const inferredOccupancy: OccupancyType =
+      prevDemand?.voltage === 208 || prevDemand?.voltage === 480 || prevDemand?.poles === 3
+        ? 'commercial'
+        : 'residential'
+    const kind = next.equipmentKind as HvacEquipmentKind
+    const tons = typeof next.coolingTons === 'number' && Number.isFinite(next.coolingTons) ? next.coolingTons : 3
+    const rawStrip = next.heatStripKw
+    const wasBlowerOnlyAhu =
+      previous?.equipmentKind === 'air-handler' &&
+      prevDemand?.voltage === 120 &&
+      prevDemand?.poles === 1 &&
+      prevDemand?.loadCategory === 'motor'
+    const heatStripKw =
+      typeof rawStrip === 'number' && Number.isFinite(rawStrip)
+        ? rawStrip
+        : kind === 'air-handler'
+          ? wasBlowerOnlyAhu && !('heatStripKw' in patchRec)
+            ? 0
+            : tons <= 2.5
+              ? 5
+              : tons <= 3.5
+                ? 10
+                : tons <= 5.0
+                  ? 15
+                  : 20
+          : undefined
+    return {
+      electricalDemand: getHvacEquipmentElectricalDemand({
+        kind,
+        coolingTons: tons,
+        ...(heatStripKw !== undefined ? { heatStripKw } : {}),
+        occupancy: inferredOccupancy,
+      }),
+    }
+  },
 }
 
 export const hvacPlenumParametrics: ParametricDescriptor<HvacPlenumNode> = {

@@ -24,6 +24,26 @@ import { type DuctMaterial, type DuctShape, type HvacDuctSystem, METERS_TO_FEET,
 import { HVAC_SCHEDULE_VIEW_ID } from '../render'
 import { useHvacUi } from './store'
 
+export function summarizeNodeFindingPill(
+  nodeFindings: ReadonlyArray<{ severity: 'error' | 'warning' | 'info' }>,
+  codeEdition: string,
+): { hasError: boolean; hasWarning: boolean; hasInfo: boolean; label: string } {
+  const errorCount = nodeFindings.filter((f) => f.severity === 'error').length
+  const warningCount = nodeFindings.filter((f) => f.severity === 'warning').length
+  const infoCount = nodeFindings.filter((f) => f.severity === 'info').length
+  const hasError = errorCount > 0
+  const hasWarning = warningCount > 0
+  const hasInfo = infoCount > 0 && !hasError && !hasWarning
+  const label = hasError
+    ? `NOT TO CODE (${errorCount})`
+    : hasWarning
+      ? `WARNINGS (${warningCount})`
+      : hasInfo
+        ? `INFO (${infoCount})`
+        : `${codeEdition} COMPLIANT`
+  return { hasError, hasWarning, hasInfo, label }
+}
+
 export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
   const nodes = useScene((s) => s.nodes) as unknown as Readonly<Record<string, SceneNodeLike>>
   const codeEdition = useHvacUi((s) => s.codeEdition)
@@ -94,9 +114,7 @@ export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
   const demand = raw.electricalDemand as ElectricalPowerDemand | null | undefined
   const gasBtuh = typeof raw.gasBtuh === 'number' ? raw.gasBtuh : 0
 
-  const hasError = nodeFindings.some((f) => f.severity === 'error')
-  const hasWarning = nodeFindings.some((f) => f.severity === 'warning')
-  const hasInfo = nodeFindings.length > 0 && !hasError && !hasWarning
+  const { hasError, hasWarning, hasInfo, label: pillLabel } = summarizeNodeFindingPill(nodeFindings, codeEdition)
 
   return (
     <div style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
@@ -127,15 +145,7 @@ export default function HvacInspectorCard({ node }: { node?: AnyNode }) {
           fontSize: 11,
         }}
       >
-        <span>
-          {hasError
-            ? `NOT TO CODE (${nodeFindings.length})`
-            : hasWarning
-              ? `WARNINGS (${nodeFindings.length})`
-              : hasInfo
-                ? `INFO (${nodeFindings.length})`
-                : `${codeEdition} COMPLIANT`}
-        </span>
+        <span>{pillLabel}</span>
         <button
           type="button"
           onClick={() => openTab('audit')}

@@ -64,9 +64,8 @@ if (!targetUrl) {
   process.exit(1)
 }
 
-const defaultPuppeteer = fs.existsSync('/home/krusch/homelab/lib/node_modules/puppeteer')
-  ? '/home/krusch/homelab/lib/node_modules/puppeteer'
-  : 'puppeteer'
+const siblingLibPuppeteer = path.resolve(rootDir, '..', '..', 'lib', 'node_modules', 'puppeteer')
+const defaultPuppeteer = fs.existsSync(siblingLibPuppeteer) ? siblingLibPuppeteer : 'puppeteer'
 const puppeteerPath = process.env.PUPPETEER_MODULE ?? defaultPuppeteer
 const puppeteerMod = (await import(puppeteerPath)) as { default?: PuppeteerLike } & PuppeteerLike
 const puppeteer: PuppeteerLike = puppeteerMod.default ?? puppeteerMod

@@ -21,6 +21,131 @@ import { buildHvacSchedule, formatHvacScheduleCsv } from '../imc/schedule'
 import AirHandlerCutawayView from './air-handler-cutaway-view'
 import { type HvacScheduleTab, useHvacUi } from './store'
 
+export function clampBomInput(raw: string | number, min: number, max: number): number {
+  const v = typeof raw === 'number' ? raw : Number(raw)
+  return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : min
+}
+
+export function resolveCutawayBranchesForUnit(
+  record: Readonly<Record<string, SceneNodeLike>>,
+  activeUnit: SceneNodeLike | null,
+  indoorUnits: ReadonlyArray<SceneNodeLike>,
+): DuctBranchAssignment[] {
+  const activeUnitLevelId = activeUnit ? resolveNodeLevelId(record, activeUnit) : null
+  const allNodes = Object.values(record)
+  const sameLevelUnits = activeUnit
+    ? indoorUnits.filter((u) => belongsToLevel(record, u, activeUnitLevelId))
+    : []
+
+  let ownedHubIds: Set<string> | null = null
+  let foreignHubIds: Set<string> | null = null
+  let activeAnchorXZ: readonly [number, number] | null = null
+
+  if (activeUnit && sameLevelUnits.length > 1) {
+    const distXZ = (a: SceneNodeLike, b: SceneNodeLike): number => {
+      const pa = Array.isArray(a.position) && a.position.length >= 3 ? a.position : [0, 0, 0]
+      const pb = Array.isArray(b.position) && b.position.length >= 3 ? b.position : [0, 0, 0]
+      return Math.hypot(Number(pa[0]) - Number(pb[0]), Number(pa[2]) - Number(pb[2]))
+    }
+    const plenumsOnLevel = allNodes.filter(
+      (n) => n.type === 'hvac:plenum' && belongsToLevel(record, n, activeUnitLevelId),
+    )
+    const nearestUnitFor = (node: SceneNodeLike): SceneNodeLike => {
+      let best = sameLevelUnits[0]!
+      let bestD = distXZ(node, best)
+      for (let i = 1; i < sameLevelUnits.length; i++) {
+        const cand = sameLevelUnits[i]!
+        const d = distXZ(node, cand)
+        if (d < bestD) {
+          bestD = d
+          best = cand
+        }
+      }
+      return best
+    }
+    const activeSupplyPlenum =
+      plenumsOnLevel
+        .filter(
+          (p) =>
+            (p.plenumKind === 'supply-plenum' || p.plenumKind === 'zone-damper-manifold') &&
+            nearestUnitFor(p).id === activeUnit.id,
+        )
+        .sort((a, b) => distXZ(a, activeUnit) - distXZ(b, activeUnit))[0] ?? null
+    const activeReturnPlenum =
+      plenumsOnLevel
+        .filter((p) => p.plenumKind === 'return-plenum' && nearestUnitFor(p).id === activeUnit.id)
+        .sort((a, b) => distXZ(a, activeUnit) - distXZ(b, activeUnit))[0] ?? null
+
+    ownedHubIds = new Set<string>([activeUnit.id])
+    if (activeSupplyPlenum) ownedHubIds.add(activeSupplyPlenum.id)
+    if (activeReturnPlenum) ownedHubIds.add(activeReturnPlenum.id)
+
+    foreignHubIds = new Set<string>()
+    for (const u of sameLevelUnits) {
+      if (u.id !== activeUnit.id) foreignHubIds.add(u.id)
+    }
+    for (const p of plenumsOnLevel) {
+      if (!ownedHubIds.has(p.id)) foreignHubIds.add(p.id)
+    }
+
+    for (const n of allNodes) {
+      if (n.type !== 'hvac:duct-run' || !belongsToLevel(record, n, activeUnitLevelId)) continue
+      const sys = String(n.system ?? '')
+      if (sys !== 'supply-trunk' && sys !== 'return-trunk') continue
+      const src = typeof n.sourceNodeId === 'string' ? n.sourceNodeId : ''
+      const tgt = typeof n.targetNodeId === 'string' ? n.targetNodeId : ''
+      if ((src && ownedHubIds.has(src)) || (tgt && ownedHubIds.has(tgt))) {
+        ownedHubIds.add(n.id)
+      } else if ((src && foreignHubIds.has(src)) || (tgt && foreignHubIds.has(tgt))) {
+        foreignHubIds.add(n.id)
+      } else if (Array.isArray(n.path) && n.path.length > 0) {
+        const pt = sys === 'return-trunk' ? n.path[n.path.length - 1]! : n.path[0]!
+        const owner = nearestUnitFor({ id: n.id, type: 'point', position: pt })
+        if (owner.id === activeUnit.id) ownedHubIds.add(n.id)
+        else foreignHubIds.add(n.id)
+      }
+    }
+
+    const anchorNode = activeSupplyPlenum ?? activeUnit
+    if (Array.isArray(anchorNode.position) && anchorNode.position.length >= 3) {
+      activeAnchorXZ = [Number(anchorNode.position[0]), Number(anchorNode.position[2])]
+    }
+  }
+
+  const out: DuctBranchAssignment[] = []
+  let idx = 0
+  for (const n of allNodes) {
+    if (n.type !== 'hvac:duct-run') continue
+    if (activeUnitLevelId && !belongsToLevel(record, n, activeUnitLevelId)) continue
+    const sys = String(n.system ?? '')
+    if (sys !== 'supply-branch' && sys !== 'return-branch') continue
+    if (ownedHubIds && foreignHubIds && activeUnit) {
+      const src = typeof n.sourceNodeId === 'string' ? n.sourceNodeId : ''
+      const tgt = typeof n.targetNodeId === 'string' ? n.targetNodeId : ''
+      if ((src && foreignHubIds.has(src)) || (tgt && foreignHubIds.has(tgt))) continue
+      if (!((src && ownedHubIds.has(src)) || (tgt && ownedHubIds.has(tgt)))) {
+        if (activeAnchorXZ && Array.isArray(n.path) && n.path.length > 0) {
+          const refPt = sys === 'return-branch' ? n.path[n.path.length - 1]! : n.path[0]!
+          const activeD = Math.hypot(Number(refPt[0]) - activeAnchorXZ[0], Number(refPt[2]) - activeAnchorXZ[1])
+          const closerOther = sameLevelUnits.some((u) => {
+            if (u.id === activeUnit.id || !Array.isArray(u.position) || u.position.length < 3) return false
+            return Math.hypot(Number(refPt[0]) - Number(u.position[0]), Number(refPt[2]) - Number(u.position[2])) < activeD - 1e-3
+          })
+          if (closerOther) continue
+        }
+      }
+    }
+    out.push({
+      index: idx++,
+      label: typeof n.name === 'string' && n.name ? n.name : n.id,
+      cfm: typeof n.airflowCfm === 'number' ? n.airflowCfm : 120,
+      diameterIn: typeof n.diameter === 'number' ? n.diameter : 6,
+      side: sys === 'return-branch' ? 'return' : 'supply',
+    })
+  }
+  return out
+}
+
 export default function HvacScheduleView() {
   const nodes = useScene((s) => s.nodes)
   const setSelection = useViewer((s) => s.setSelection)
@@ -103,24 +228,8 @@ export default function HvacScheduleView() {
   )
   const cutawayBranches = useMemo<DuctBranchAssignment[]>(() => {
     if (activeTab !== 'cutaway') return []
-    const activeUnitLevelId = activeUnit ? resolveNodeLevelId(record, activeUnit) : null
-    const out: DuctBranchAssignment[] = []
-    let idx = 0
-    for (const n of Object.values(record)) {
-      if (n.type !== 'hvac:duct-run') continue
-      if (activeUnitLevelId && !belongsToLevel(record, n, activeUnitLevelId)) continue
-      const sys = String(n.system ?? '')
-      if (sys !== 'supply-branch' && sys !== 'return-branch') continue
-      out.push({
-        index: idx++,
-        label: typeof n.name === 'string' && n.name ? n.name : n.id,
-        cfm: typeof n.airflowCfm === 'number' ? n.airflowCfm : 120,
-        diameterIn: typeof n.diameter === 'number' ? n.diameter : 6,
-        side: sys === 'return-branch' ? 'return' : 'supply',
-      })
-    }
-    return out
-  }, [record, activeTab, activeUnit])
+    return resolveCutawayBranchesForUnit(record, activeUnit, indoorUnits)
+  }, [record, activeTab, activeUnit, indoorUnits])
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
@@ -406,8 +515,9 @@ export default function HvacScheduleView() {
               <input
                 type="number"
                 min={0}
+                max={1000}
                 value={laborRateUsd}
-                onChange={(e) => setLaborRateUsd(Math.max(0, Number(e.target.value) || 0))}
+                onChange={(e) => setLaborRateUsd(clampBomInput(e.target.value, 0, 1000))}
                 style={numInputStyle}
               />
             </label>
@@ -416,8 +526,9 @@ export default function HvacScheduleView() {
               <input
                 type="number"
                 min={0}
+                max={100}
                 value={materialMarkupPct}
-                onChange={(e) => setMaterialMarkupPct(Math.max(0, Number(e.target.value) || 0))}
+                onChange={(e) => setMaterialMarkupPct(clampBomInput(e.target.value, 0, 100))}
                 style={numInputStyle}
               />
             </label>
@@ -426,8 +537,9 @@ export default function HvacScheduleView() {
               <input
                 type="number"
                 min={0}
+                max={100}
                 value={salesTaxPct}
-                onChange={(e) => setSalesTaxPct(Math.max(0, Number(e.target.value) || 0))}
+                onChange={(e) => setSalesTaxPct(clampBomInput(e.target.value, 0, 100))}
                 style={numInputStyle}
               />
             </label>

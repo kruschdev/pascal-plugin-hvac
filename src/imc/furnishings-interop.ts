@@ -166,7 +166,7 @@ export function inferCatalogOrFurnishingHvacRole(node: SceneNodeLike): Furnishin
   // ("acoustic grille"), ceiling fans, outdoor BBQ grills, fireplace decor, or general furniture/appliances.
   // Exempt explicit HVAC compound phrases (e.g. "Under-Cabinet Range Hood", "Over-Door Transfer Grille", "Slide-In Gas Range").
   const hasExplicitHvacCompound =
-    /\b(range[- ]?hood|exhaust[- ]?hood|vent[- ]?hood|transfer[- ]?(grille|grate)|supply[- ]?(register|grate|grille|diffuser)|return[- ]?(air[- ]?)?(grille|grate|vent|register)|(gas|slide[- ]?in|induction|dual[- ]?fuel|freestanding)\s+range|cooktop|stove)\b/.test(
+    /\b(range[- ]?hood|exhaust[- ]?hood|vent[- ]?hood|bath[- ]?exhaust[- ]?fan|air[- ]?handler|gas[- ]?furnace|dehumidifier|transfer[- ]?(grille|grate)|supply[- ]?(register|grate|grille|diffuser)|return[- ]?(air[- ]?)?(grille|grate|vent|register)|(gas|slide[- ]?in|induction|dual[- ]?fuel|freestanding)\s+range|cooktop|stove)\b/.test(
       hay,
     ) || assetId === 'hood'
   if (
@@ -255,6 +255,47 @@ export function inferCatalogOrFurnishingHvacRole(node: SceneNodeLike): Furnishin
     return isOutdoor
       ? { role: 'equipment', equipmentKind: 'mini-split-outdoor', coolingTons: 2, sku, label: rawName || 'Mini-Split Outdoor' }
       : { role: 'terminal', terminalKind: 'mini-split-wall-head', defaultCfm: 280, defaultNeckIn: 0, sku, label: rawName || 'Mini-Split Wall Head' }
+  }
+  if (/\bbath[- ]?exhaust[- ]?fan\b/.test(hay)) {
+    return {
+      role: 'equipment',
+      equipmentKind: 'bath-exhaust-fan',
+      coolingTons: 0,
+      sku,
+      label: rawName || 'Bath Exhaust Fan',
+    }
+  }
+  if (/\bair[- ]?handler\b/.test(hay)) {
+    const tonMatch = rawName.match(/\b(\d(?:\.\d)?)\s*-?\s*ton\b/i)
+    const coolingTons = tonMatch ? Number(tonMatch[1]) : 3
+    return {
+      role: 'equipment',
+      equipmentKind: 'air-handler',
+      coolingTons: Number.isFinite(coolingTons) && coolingTons >= 0 ? coolingTons : 3,
+      sku,
+      label: rawName || 'Air Handler',
+    }
+  }
+  if (/\b(gas[- ]?)?furnace\b/.test(hay)) {
+    const is80 = /\b80\s*%|\b80[- ]?afue\b/i.test(hay)
+    const tonMatch = rawName.match(/\b(\d(?:\.\d)?)\s*-?\s*ton\b/i)
+    const coolingTons = tonMatch ? Number(tonMatch[1]) : is80 ? 0 : 3
+    return {
+      role: 'equipment',
+      equipmentKind: is80 ? 'gas-furnace-80' : 'gas-furnace-96',
+      coolingTons: Number.isFinite(coolingTons) && coolingTons >= 0 ? coolingTons : 3,
+      sku,
+      label: rawName || (is80 ? '80% Gas Furnace' : '96% Condensing Gas Furnace'),
+    }
+  }
+  if (/\bdehumidifier\b/.test(hay)) {
+    return {
+      role: 'equipment',
+      equipmentKind: 'dehumidifier-whole-house',
+      coolingTons: 0,
+      sku,
+      label: rawName || 'Whole-House Dehumidifier',
+    }
   }
   if (/\b(condenser|heat[- ]?pump|ac[- ]?block|air[- ]?conditioner[- ]?block)\b/.test(hay)) {
     return {
