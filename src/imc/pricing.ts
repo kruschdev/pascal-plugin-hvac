@@ -3,6 +3,12 @@
  * Framework-free: zero React, Three.js, or `@pascal-app/*` imports.
  */
 
+import {
+  type BomCostScope,
+  type PascalBomFragment,
+  createBomLine,
+  slugifyBomSku,
+} from '@kruschdev/pascal-mep-kernel/bom'
 import type { SceneNodeLike } from './framing-interop'
 import { type HvacSchedule, buildHvacSchedule } from './schedule'
 import {
@@ -341,4 +347,52 @@ export function formatHvacBomCsv(bom: HvacBomResult): string {
   rows.push(['Summary', 'Labor Subtotal', '', '', '', '', bom.totalLaborHours.toFixed(2), bom.subtotalLaborUsd.toFixed(2), bom.subtotalLaborUsd.toFixed(2)].join(','))
   rows.push(['Summary', 'Grand Total', '', '', '', (bom.subtotalMaterialUsd + bom.markupUsd + bom.taxUsd).toFixed(2), bom.totalLaborHours.toFixed(2), bom.subtotalLaborUsd.toFixed(2), bom.grandTotalUsd.toFixed(2)].join(','))
   return [header.join(','), ...rows].join('\n')
+}
+
+function resolveHvacCostScope(category: HvacBomLine['category']): BomCostScope {
+  if (category === 'Equipment') return 'assembly'
+  if (category === 'Fittings & Accessories') return 'consumable'
+  return 'rough-in'
+}
+
+/**
+ * Convert an `HvacBomResult` into a canonical `@kruschdev/pascal-mep-kernel/bom` fragment (`pascal-bom/1.0`).
+ */
+export function toHvacPascalBom(
+  bom: HvacBomResult,
+  options: { readonly laborRateUsd?: number } = {},
+): PascalBomFragment {
+  const lines = bom.lines.map((line) =>
+    createBomLine({
+      sourcePlugin: 'pascal-plugin-hvac',
+      trade: 'hvac',
+      category: line.category,
+      costScope: resolveHvacCostScope(line.category),
+      sku: slugifyBomSku('HVC', line.item),
+      name: line.item,
+      quantity: line.quantity,
+      unit: line.unit,
+      unitMaterialUsd: line.unitMaterialUsd,
+      extendedMaterialUsd: line.materialUsd,
+      extendedLaborHours: line.laborHours,
+      laborRateUsd: options.laborRateUsd,
+      extendedLaborUsd: line.laborUsd,
+    }),
+  )
+
+  return {
+    plugin: 'pascal-plugin-hvac',
+    pluginVersion: '0.2.1',
+    laborIncluded: true,
+    lines,
+  }
+}
+
+export function buildHvacPascalBom(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  options: HvacPricingOptions = {},
+): PascalBomFragment {
+  return toHvacPascalBom(buildHvacBom(nodes, options), {
+    laborRateUsd: options.laborRateUsd,
+  })
 }
