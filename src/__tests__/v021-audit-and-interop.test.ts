@@ -409,8 +409,8 @@ describe('v0.2.1 Publish-Readiness Audit Fixes & Furnishings/Catalog Grate Inter
   test('CON-01 & CON-02: shared constants match package version 0.2.1 and hvac_generate_schedule aligns includeInsulation=true', () => {
     expect(HVAC_PLUGIN_ID).toBe('krusch:hvac')
     expect(HVAC_SCHEDULE_VIEW_ID).toBe('krusch:hvac:schedule')
-    expect(HVAC_PLUGIN_VERSION).toBe('0.2.1')
-    expect(hvacAgentTools.version).toBe('0.2.1')
+    expect(HVAC_PLUGIN_VERSION).toBe('0.3.0')
+    expect(hvacAgentTools.version).toBe('0.3.0')
 
     const scene = makeHouseWithGarageAndOpenKitchen()
     const sched = hvacAgentOperations.hvac_generate_schedule(scene as never, {})

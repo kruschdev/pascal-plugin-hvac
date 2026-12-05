@@ -394,7 +394,7 @@ export function toHvacPascalBom(
 
   return {
     plugin: 'pascal-plugin-hvac',
-    pluginVersion: '0.2.1',
+    pluginVersion: '0.3.0',
     laborIncluded: true,
     lines,
   }

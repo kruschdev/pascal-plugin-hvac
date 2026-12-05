@@ -5,4 +5,4 @@
 
 export const HVAC_PLUGIN_ID = 'krusch:hvac' as const
 export const HVAC_SCHEDULE_VIEW_ID = 'krusch:hvac:schedule' as const
-export const HVAC_PLUGIN_VERSION = '0.2.1' as const
+export const HVAC_PLUGIN_VERSION = '0.3.0' as const
