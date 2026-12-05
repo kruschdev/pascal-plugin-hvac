@@ -91,7 +91,7 @@ function readHvacElectricalDemand(n: SceneNodeLike): ElectricalPowerDemand | nul
       ? (n.equipmentKind as HvacEquipmentKind)
       : null
 
-  if (kind) {
+  if (kind && Object.hasOwn(HVAC_EQUIPMENT_SPECS, kind)) {
     const inferredOccupancy: OccupancyType =
       n.occupancy === 'commercial' || raw?.voltage === 208 || raw?.voltage === 480 || raw?.poles === 3
         ? 'commercial'
@@ -118,7 +118,7 @@ function readHvacElectricalDemand(n: SceneNodeLike): ElectricalPowerDemand | nul
       occupancy: inferredOccupancy,
     })
 
-    if (!expected.required) return null
+    if (!expected || !expected.required) return null
 
     if (raw && typeof raw === 'object' && raw.required === true) {
       const rawVoltage = raw.voltage === 240 || raw.voltage === 208 || raw.voltage === 480 ? raw.voltage : 120
@@ -200,7 +200,7 @@ export function buildHvacElectricalCoordination(
 
   const poweredUnits: Array<{ node: SceneNodeLike; demand: ElectricalPowerDemand }> = []
   for (const n of all) {
-    if (n.type !== 'hvac:equipment') continue
+    if (n.type !== 'hvac:equipment' || n.visible === false) continue
     const demand = readHvacElectricalDemand(n)
     if (!demand || !demand.required) continue
     poweredUnits.push({ node: n, demand })
@@ -500,11 +500,12 @@ export function buildHvacSchedule(
   let terminalCount = 0
 
   for (const n of all) {
+    if (n.visible === false) continue
     if (n.type === 'hvac:equipment') {
       equipmentCount += 1
       const k = String(n.equipmentKind ?? '')
       if (
-        HVAC_EQUIPMENT_SPECS[k as HvacEquipmentKind]?.usesFuelGas !== false &&
+        (!Object.hasOwn(HVAC_EQUIPMENT_SPECS, k) || HVAC_EQUIPMENT_SPECS[k as HvacEquipmentKind]?.usesFuelGas !== false) &&
         typeof n.gasBtuh === 'number' &&
         Number.isFinite(n.gasBtuh) &&
         n.gasBtuh > 0

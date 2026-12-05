@@ -6,6 +6,19 @@ describe('pascal-plugin-hvac BOM adapter regressions', () => {
     const bom = buildHvacBom({
       eqProto: { id: 'eqProto', type: 'hvac:equipment', equipmentKind: 'constructor' as any },
       eqHidden: { id: 'eqHidden', type: 'hvac:equipment', equipmentKind: 'gas-furnace-96', visible: false },
+      ductHidden: {
+        id: 'ductHidden',
+        type: 'hvac:duct-run',
+        system: 'supply-trunk',
+        material: 'galvanized-sheet',
+        shape: 'round',
+        diameter: 10,
+        path: [
+          [0, 3, 0],
+          [10, 3, 0],
+        ],
+        visible: false,
+      },
       eqRough: { id: 'eqRough', type: 'hvac:equipment', equipmentKind: 'gas-furnace-96', roughInOnly: true },
       eqStd: { id: 'eqStd', type: 'hvac:equipment', equipmentKind: 'gas-furnace-96' },
       plProto: { id: 'plProto', type: 'hvac:plenum', plenumKind: 'toString' as any },
