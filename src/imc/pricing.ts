@@ -8,6 +8,8 @@ import {
   type PascalBomFragment,
   createBomLine,
   slugifyBomSku,
+  applyCallerInjectedPartsToFragment,
+  type CallerInjectedPart,
 } from '@kruschdev/pascal-mep-kernel/bom'
 import type { SceneNodeLike } from './framing-interop'
 import { type HvacSchedule, buildHvacSchedule } from './schedule'
@@ -400,15 +402,23 @@ export function toHvacPascalBom(
   }
 }
 
+export interface PascalBomBuildOptions {
+  readonly injectedParts?: readonly CallerInjectedPart[]
+}
+
 export function buildHvacPascalBom(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   options: HvacPricingOptions = {},
+  bomOptions: PascalBomBuildOptions = {},
 ): PascalBomFragment {
   const effectiveLaborRate =
     typeof options.laborRateUsd === 'number' && Number.isFinite(options.laborRateUsd)
       ? Math.max(0, options.laborRateUsd)
       : 120
-  return toHvacPascalBom(buildHvacBom(nodes, { ...options, laborRateUsd: effectiveLaborRate }), {
+  const fragment = toHvacPascalBom(buildHvacBom(nodes, { ...options, laborRateUsd: effectiveLaborRate }), {
     laborRateUsd: effectiveLaborRate,
   })
+  return Array.isArray(bomOptions.injectedParts) && bomOptions.injectedParts.length > 0
+    ? applyCallerInjectedPartsToFragment(fragment, bomOptions.injectedParts)
+    : fragment
 }
