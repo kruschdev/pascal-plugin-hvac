@@ -78,7 +78,7 @@ export const hvacHostPanel: EditorHostPanel = {
     'Author editable residential and light-commercial HVAC systems with room-by-room ACCA Manual J heating/cooling loads, Manual D equal-friction ductwork, Manual S equipment & R-454B/R-32/R-410A lineset sizing, ASHRAE 62.2 ERV ventilation, IECC building envelope insulation takeoffs, Priority #3 obstacle-aware routing, Structural/Bones joist-bay & soffit coordination, and automatic Electrical panel breaker handoff.',
   category: 'MEP & Engineering',
   creator: {
-    name: 'Kevin Ruschman (@kruschdev)',
+    name: '@kruschdev',
     url: 'https://github.com/kruschdev',
   },
   pluginUrl: 'https://github.com/kruschdev/pascal-plugin-hvac',

@@ -836,6 +836,55 @@ export function auditSceneHvac(
     }
   }
 
+  // 4. IMC 505.1 / Range Hood Alignment — verify range-hood sits directly above a placed kitchen range appliance (<= 0.75m XZ)
+  const kitchenRanges = Object.values(nodes).filter((n) => {
+    if (!n || n.visible === false) return false
+    if (n.type !== 'catalog:sku-item' && n.type !== 'furnishings:item') return false
+    if (!Array.isArray(n.position) || !Number.isFinite(n.position[0]) || !Number.isFinite(n.position[2])) {
+      return false
+    }
+    const label = `${n.name ?? ''} ${(n as Record<string, unknown>).itemKind ?? ''} ${(n as Record<string, unknown>).sku ?? ''}`
+    return /\b(?:range|stove|cooktop)\b/i.test(label) && !/\b(?:hood|receptacle|outlet|art|painting)\b/i.test(label)
+  })
+  if (kitchenRanges.length > 0) {
+    for (const eq of Object.values(nodes)) {
+      if (
+        !eq ||
+        eq.visible === false ||
+        eq.type !== 'hvac:equipment' ||
+        eq.equipmentKind !== 'range-hood' ||
+        !Array.isArray(eq.position) ||
+        !Number.isFinite(eq.position[0]) ||
+        !Number.isFinite(eq.position[2])
+      ) {
+        continue
+      }
+      const eqPos = eq.position as [number, number, number]
+      const eqLvl = resolveNodeLevelId(nodes, eq) ?? (eq.parentId ?? null)
+      const sameLvlRanges = kitchenRanges.filter((r) => {
+        const rLvl = resolveNodeLevelId(nodes, r) ?? (r.parentId ?? null)
+        return !eqLvl || !rLvl || rLvl === eqLvl
+      })
+      if (sameLvlRanges.length === 0) continue
+      let minDist = Infinity
+      for (const r of sameLvlRanges) {
+        const rp = r.position as [number, number, number]
+        const d = Math.hypot(eqPos[0] - rp[0], eqPos[2] - rp[2])
+        if (Number.isFinite(d) && d < minDist) minDist = d
+      }
+      if (Number.isFinite(minDist) && minDist > 0.75) {
+        push({
+          severity: 'warning',
+          codeRef: 'IMC 505.1 / Range Hood Alignment',
+          title: `Kitchen range exhaust hood misaligned (${round2(minDist)} m from range)`,
+          detail: `${eq.name ?? eq.id} is ${round2(minDist)} m XZ away from the nearest kitchen range appliance (recommended <= 0.75 m directly over cooktop).`,
+          suggestedFix: 'Align range-hood XZ position directly over the kitchen range appliance and route exhaust duct to the nearest exterior wall or roof.',
+          nodeIds: [eq.id],
+        })
+      }
+    }
+  }
+
   const result: HvacAuditResult = {
     codeEdition,
     climateZone,

@@ -120,4 +120,4 @@ bash scripts/add-voiceover.sh --voice Charon
 
 ## License
 
-MIT. Created by Kevin Ruschman ([@kruschdev](https://github.com/kruschdev)). See [LICENSE](LICENSE).
+MIT. Created by [@kruschdev](https://github.com/kruschdev). See [LICENSE](LICENSE).
