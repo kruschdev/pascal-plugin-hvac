@@ -656,6 +656,20 @@ export function findNearestExteriorWallPoints(params: {
   return results
 }
 
+export type CeilingJoistPlaneEnvelope = {
+  readonly segId: string
+  readonly px: number
+  readonly pz: number
+  readonly cosR: number
+  readonly sinR: number
+  readonly localMinX: number
+  readonly localMaxX: number
+  readonly localMinZ: number
+  readonly localMaxZ: number
+  readonly joistBotY: number
+  readonly joistTopY: number
+}
+
 export type AtticRoofEnvelope = {
   wallH: number
   pitchRiseOver12: number
@@ -669,12 +683,19 @@ export type AtticRoofEnvelope = {
   eaveY: number
   roofYAt: (x: number, z: number) => number
   rafterBottomY?: (x: number, z: number) => number
+  explicitOverhangRafterBottomY?: (x: number, z: number) => number | null
+  joistPlanes?: ReadonlyArray<CeilingJoistPlaneEnvelope>
+  vaultedPolygons?: ReadonlyArray<ReadonlyArray<readonly [number, number]>>
+  ridgeSpines?: { readonly xs: ReadonlyArray<number>; readonly zs: ReadonlyArray<number> }
+  hasCrossGables?: boolean
 }
 
 /**
  * Compute the pitched attic roof plane `roofYAt(x, z)` via `@kruschdev/pascal-mep-kernel`'s
  * `compileLevelRoofShell` (full cycle-safe nested `roof` parent transforms + 7 roof types,
- * tightened to explicit `roof-segment` nodes on the target or adopted wall-less roof level).
+ * tightened to explicit `roof-segment` nodes on the target or adopted wall-less roof level),
+ * plus exact unvented single-slope `actualRoofStyle: 'shed'` (`x-shed`) cathedral rafters,
+ * downward-sloping eave overhang rafters, and horizontal `ceiling-joist` deck planes.
  */
 export function buildAtticRoofEnvelope(
   nodes: Readonly<Record<string, SceneNodeLike>>,
@@ -688,6 +709,14 @@ export function buildAtticRoofEnvelope(
     clampOverhangToEave: true,
     footprintPadM: 0.15,
   })
+  const overhangShell =
+    shell.segments.length > 0
+      ? compileLevelRoofShell(kernelNodes, levelId, wallH, {
+          wallBounds: bounds,
+          clampOverhangToEave: false,
+          footprintPadM: 0.75,
+        })
+      : null
   const hasRoofAbove = isHighestWalledLevelInBuilding(kernelNodes, levelId)
   const pitchRiseOver12 = shell.isFlatRoof
     ? 0
@@ -703,12 +732,289 @@ export function buildAtticRoofEnvelope(
   const eaveY =
     shell.segments.length > 0 ? Math.min(...shell.segments.map((s) => s.eaveY)) : wallH
 
+  type XShedPlane = {
+    readonly cx: number
+    readonly cz: number
+    readonly cos: number
+    readonly sin: number
+    readonly halfW: number
+    readonly halfD: number
+    readonly overhangM: number
+    readonly eaveY: number
+    readonly slopeX: number
+    readonly reverseX: boolean
+  }
+  type TruePitchedPlane = {
+    readonly cx: number
+    readonly cz: number
+    readonly cos: number
+    readonly sin: number
+    readonly halfW: number
+    readonly halfD: number
+    readonly overhangM: number
+    readonly eaveY: number
+    readonly slope: number
+    readonly vertDropM: number
+    readonly kind: 'gable' | 'hip' | 'shed'
+    readonly northClipZ?: number
+  }
+  type FlatCricketPlane = {
+    readonly cx: number
+    readonly cz: number
+    readonly cos: number
+    readonly sin: number
+    readonly halfW: number
+    readonly halfD: number
+    readonly eaveY: number
+  }
+  const xShedPlanes: XShedPlane[] = []
+  const truePitchedPlanes: TruePitchedPlane[] = []
+  const flatCricketPlanes: FlatCricketPlane[] = []
+  const joistPlanes: CeilingJoistPlaneEnvelope[] = []
+
+  const vaultedPolygons: Array<ReadonlyArray<readonly [number, number]>> = []
+  for (const n of Object.values(nodes)) {
+    if (!n || n.visible === false || n.type !== 'ceiling' || !belongsToLevel(nodes, n, levelId)) continue
+    const rec = n as Record<string, unknown>
+    const isVault =
+      rec.vaulted === true || (typeof rec.vaultStyle === 'string' && rec.vaultStyle !== 'flat')
+    if (!isVault || !Array.isArray(rec.polygon) || rec.polygon.length < 3) continue
+    const poly: Array<readonly [number, number]> = []
+    for (const pt of rec.polygon) {
+      if (
+        Array.isArray(pt) &&
+        typeof pt[0] === 'number' &&
+        typeof pt[1] === 'number' &&
+        Number.isFinite(pt[0]) &&
+        Number.isFinite(pt[1])
+      ) {
+        poly.push([pt[0], pt[1]])
+      }
+    }
+    if (poly.length >= 3) vaultedPolygons.push(poly)
+  }
+
+  for (const cSeg of shell.segments) {
+    const rawSeg = nodes[cSeg.id] as Record<string, unknown> | undefined
+    const rMeta =
+      rawSeg?.metadata && typeof rawSeg.metadata === 'object'
+        ? (rawSeg.metadata as Record<string, unknown>)
+        : null
+    const isXShed =
+      (rawSeg?.actualRoofStyle === 'shed' || rMeta?.actualRoofStyle === 'shed') &&
+      cSeg.roofType !== 'shed'
+    if (isXShed) {
+      const baseSlope = Math.max(0.01, Math.tan(cSeg.pitchRad))
+      const rawRoofH = rawSeg?.roofHeight
+      const riseX = Math.max(
+        0.05,
+        typeof rawRoofH === 'number' && Number.isFinite(rawRoofH) ? rawRoofH : cSeg.width * baseSlope,
+      )
+      xShedPlanes.push({
+        cx: cSeg.cx,
+        cz: cSeg.cz,
+        cos: cSeg.cos,
+        sin: cSeg.sin,
+        halfW: cSeg.width * 0.5,
+        halfD: cSeg.depth * 0.5,
+        overhangM: cSeg.overhangM,
+        eaveY: cSeg.eaveY,
+        slopeX: riseX / Math.max(0.2, cSeg.width),
+        reverseX: Boolean(rMeta?.reverseSlopeX),
+      })
+      continue
+    }
+    if (cSeg.roofType === 'flat' || cSeg.pitchRad <= 0.04) {
+      flatCricketPlanes.push({
+        cx: cSeg.cx,
+        cz: cSeg.cz,
+        cos: cSeg.cos,
+        sin: cSeg.sin,
+        halfW: cSeg.width * 0.5,
+        halfD: cSeg.depth * 0.5,
+        eaveY: cSeg.eaveY,
+      })
+    } else if (!rMeta?.valleyClip) {
+      const pKind: 'gable' | 'hip' | 'shed' =
+        cSeg.roofType === 'shed'
+          ? 'shed'
+          : cSeg.roofType === 'hip' || cSeg.roofType === 'dutch'
+            ? 'hip'
+            : 'gable'
+      const rawNorthRun =
+        typeof rMeta?.northClipRun === 'number' && Number.isFinite(rMeta.northClipRun)
+          ? rMeta.northClipRun
+          : typeof rMeta?.northRun === 'number' && Number.isFinite(rMeta.northRun)
+            ? rMeta.northRun
+            : cSeg.depth * 0.5
+      const northClipZ =
+        pKind === 'gable' && rawNorthRun < cSeg.depth * 0.5 - 0.05 ? -rawNorthRun : undefined
+      truePitchedPlanes.push({
+        cx: cSeg.cx,
+        cz: cSeg.cz,
+        cos: cSeg.cos,
+        sin: cSeg.sin,
+        halfW: cSeg.width * 0.5,
+        halfD: cSeg.depth * 0.5,
+        overhangM: cSeg.overhangM,
+        eaveY: cSeg.eaveY,
+        slope: Math.tan(cSeg.pitchRad),
+        vertDropM: 0.06 + 0.092 / Math.max(0.45, Math.cos(cSeg.pitchRad)),
+        kind: pKind,
+        ...(northClipZ !== undefined ? { northClipZ } : {}),
+      })
+    }
+    if (
+      rMeta?.openSides ||
+      rMeta?.valleyClip ||
+      cSeg.roofType === 'flat' ||
+      (cSeg.roofType !== 'gable' && cSeg.roofType !== 'shed')
+    ) {
+      continue
+    }
+    const yBaseLocal = cSeg.eaveY - cSeg.wallHeightM
+    const nRun =
+      typeof rMeta?.northClipRun === 'number' && Number.isFinite(rMeta.northClipRun)
+        ? rMeta.northClipRun
+        : typeof rMeta?.northRun === 'number' && Number.isFinite(rMeta.northRun)
+          ? rMeta.northRun
+          : cSeg.depth * 0.5
+    const sRun =
+      typeof rMeta?.southClipRun === 'number' && Number.isFinite(rMeta.southClipRun)
+        ? rMeta.southClipRun
+        : typeof rMeta?.southRun === 'number' && Number.isFinite(rMeta.southRun)
+          ? rMeta.southRun
+          : cSeg.depth * 0.5
+    const segCenterCz = (sRun - nRun) * 0.5
+    const segWorldCx = cSeg.cx + segCenterCz * cSeg.sin
+    const segWorldCz = cSeg.cz + segCenterCz * cSeg.cos
+    if (yBaseLocal > wallH + 0.06 && vaultedPolygons.some((vp) => pointInPolygon2D(segWorldCx, segWorldCz, vp))) {
+      continue
+    }
+    const joistHalfW = Math.max(0.2, cSeg.width * 0.5 - cSeg.overhangM)
+    joistPlanes.push({
+      segId: cSeg.id,
+      px: cSeg.cx,
+      pz: cSeg.cz,
+      cosR: cSeg.cos,
+      sinR: cSeg.sin,
+      localMinX: -joistHalfW + 0.06,
+      localMaxX: joistHalfW - 0.06,
+      localMinZ: cSeg.roofType === 'shed' ? -cSeg.depth * 0.5 : -nRun,
+      localMaxZ: cSeg.roofType === 'shed' ? cSeg.depth * 0.5 : sRun,
+      joistBotY: cSeg.roofType === 'shed' ? yBaseLocal - 0.02 : yBaseLocal - 0.012,
+      joistTopY: cSeg.roofType === 'shed' ? yBaseLocal + 0.14 : yBaseLocal + 0.172,
+    })
+  }
+
+  const evalXShedCeilY = (x: number, z: number, padM: number): number | null => {
+    let best: number | null = null
+    for (const xs of xShedPlanes) {
+      const dx = x - xs.cx
+      const dz = z - xs.cz
+      const lx = dx * xs.cos - dz * xs.sin
+      const lz = dx * xs.sin + dz * xs.cos
+      if (Math.abs(lx) > xs.halfW + xs.overhangM + padM || Math.abs(lz) > xs.halfD + xs.overhangM + padM) {
+        continue
+      }
+      const runFromLow = xs.reverseX ? xs.halfW + lx : xs.halfW - lx
+      const yCeil = xs.eaveY + runFromLow * xs.slopeX
+      if (best === null || yCeil < best) best = yCeil
+    }
+    return best
+  }
+
+  const evalTruePlaneAt = (
+    tp: TruePitchedPlane,
+    x: number,
+    z: number,
+  ): { ySurf: number; yRafterBot: number; outX: number; outZ: number; inRakeOverhang: boolean } | null => {
+    const dx = x - tp.cx
+    const dz = z - tp.cz
+    const lx = dx * tp.cos - dz * tp.sin
+    const lz = dx * tp.sin + dz * tp.cos
+    const minLocalZ =
+      tp.northClipZ !== undefined ? tp.northClipZ - tp.overhangM - 0.03 : -(tp.halfD + tp.overhangM + 0.03)
+    if (Math.abs(lx) > tp.halfW + tp.overhangM + 0.03 || lz < minLocalZ || lz > tp.halfD + tp.overhangM + 0.03) {
+      return null
+    }
+    const inRakeOverhang = tp.kind !== 'hip' && Math.abs(lx) > tp.halfW - 0.04
+    let runFromEave: number
+    let localOutX = 0
+    let localOutZ = 0
+    if (tp.kind === 'shed') {
+      runFromEave = tp.halfD - lz
+      localOutZ = 1
+    } else if (tp.kind === 'hip') {
+      const dzEave = tp.halfD - Math.abs(lz)
+      const dxEave = tp.halfW - Math.abs(lx)
+      if (dzEave <= dxEave) {
+        runFromEave = dzEave
+        localOutZ = lz >= 0 ? 1 : -1
+      } else {
+        runFromEave = dxEave
+        localOutX = lx >= 0 ? 1 : -1
+      }
+    } else {
+      runFromEave = tp.halfD - Math.abs(lz)
+      localOutZ = lz >= 0 ? 1 : -1
+    }
+    const ySurf = tp.eaveY + runFromEave * tp.slope
+    // Account for (2) 2x10 purlin-beam underside at asymmetric north-clipped gable break (`breakY - 0.2575m`)
+    // and shed high-edge purlin (`yHigh - 0.2375m`) in `framing-graph.ts`.
+    let effDropM = tp.vertDropM
+    if (tp.northClipZ !== undefined && Math.abs(lz - tp.northClipZ) <= 0.16) {
+      effDropM = Math.max(effDropM, 0.265)
+    } else if (tp.kind === 'shed' && Math.abs(lz - (-tp.halfD + 0.06)) <= 0.16) {
+      effDropM = Math.max(effDropM, 0.245)
+    }
+    const outX = localOutX * tp.cos + localOutZ * tp.sin
+    const outZ = -localOutX * tp.sin + localOutZ * tp.cos
+    return { ySurf, yRafterBot: ySurf - effDropM, outX, outZ, inRakeOverhang }
+  }
+
+  const maxTrueSurfAt = (x: number, z: number): number | null => {
+    let maxY: number | null = null
+    for (const tp of truePitchedPlanes) {
+      const ev = evalTruePlaneAt(tp, x, z)
+      if (ev && (maxY === null || ev.ySurf > maxY)) maxY = ev.ySurf
+    }
+    return maxY
+  }
+
+  const ridgeSpineXs: number[] = []
+  const ridgeSpineZs: number[] = []
+  let hasXRidgeSeg = false
+  let hasZRidgeSeg = false
+  for (const tp of truePitchedPlanes) {
+    if (Math.abs(tp.cos) >= 0.7) {
+      hasXRidgeSeg = true
+      const rz = round2(tp.cz)
+      if (!ridgeSpineZs.some((e) => Math.abs(e - rz) < 0.15)) ridgeSpineZs.push(rz)
+    }
+    if (Math.abs(tp.sin) >= 0.7) {
+      hasZRidgeSeg = true
+      const rx = round2(tp.cx)
+      if (!ridgeSpineXs.some((e) => Math.abs(e - rx) < 0.15)) ridgeSpineXs.push(rx)
+    }
+  }
+  const hasCrossGables = hasXRidgeSeg && hasZRidgeSeg
+
   const roofYAt = (x: number, z: number): number => {
     const distFromRidge = Math.abs((ridgeAlongX ? z : x) - center)
     const fallbackY = wallH + Math.max(0, halfSpan - distFromRidge) * (pitchRiseOver12 / 12)
     const explicitY = shell.roofSurfaceY(x, z)
-    if (explicitY !== null) return Math.min(fallbackY, explicitY)
-    return fallbackY
+    const xShedCeil = xShedPlanes.length > 0 ? evalXShedCeilY(x, z, 0.15) : null
+    let res =
+      hasCrossGables
+        ? explicitY !== null
+          ? explicitY
+          : wallH
+        : explicitY !== null
+          ? Math.min(fallbackY, explicitY)
+          : fallbackY
+    if (xShedCeil !== null) res = Math.min(res, xShedCeil + 0.14)
+    return res
   }
 
   const cosTheta =
@@ -718,7 +1024,104 @@ export function buildAtticRoofEnvelope(
   // Pitch-projected 2x8 rafter underside: framing-graph seats common-rafter centerline at roofY - 0.06
   // with 0.184m depth (half-depth 0.092 / cos(theta)).
   const rafterVertDropM = shell.isFlatRoof ? 0.12 : 0.06 + 0.092 / Math.max(0.45, cosTheta)
-  const rafterBottomY = (x: number, z: number): number => roofYAt(x, z) - rafterVertDropM
+
+  const isCoveredByFlatCricket = (qx: number, qz: number): boolean => {
+    for (const fp of flatCricketPlanes) {
+      if (fp.eaveY < wallH - 0.02) continue
+      const dx = qx - fp.cx
+      const dz = qz - fp.cz
+      const lx = dx * fp.cos - dz * fp.sin
+      const lz = dx * fp.sin + dz * fp.cos
+      if (Math.abs(lx) <= fp.halfW + 0.05 && Math.abs(lz) <= fp.halfD + 0.05) return true
+    }
+    return false
+  }
+
+  const explicitOverhangRafterBottomY = (x: number, z: number): number | null => {
+    let best: number | null = null
+    if (truePitchedPlanes.length > 0) {
+      let maxSurf: number | null = null
+      const hits: Array<{ ySurf: number; yRafterBot: number; outX: number; outZ: number; inRakeOverhang: boolean }> = []
+      for (const tp of truePitchedPlanes) {
+        const ev = evalTruePlaneAt(tp, x, z)
+        if (ev) {
+          hits.push(ev)
+          if (maxSurf === null || ev.ySurf > maxSurf) maxSurf = ev.ySurf
+        }
+      }
+      if (maxSurf !== null) {
+        if (maxSurf < wallH - 0.004 && !isCoveredByFlatCricket(x, z)) {
+          // Point is strictly outside exterior eave walls (and not bridged by a flat valley cricket) in a sloping overhang tail
+          for (const h of hits) {
+            if (h.inRakeOverhang && h.ySurf < maxSurf - 0.02) continue
+            if (h.ySurf >= maxSurf - 0.34) {
+              best = best === null ? h.yRafterBot : Math.min(best, h.yRafterBot)
+            }
+          }
+        } else if (hasCrossGables && !isCoveredByFlatCricket(x, z)) {
+          // Interior overhang tail of a perpendicular cross-gable protruding below `wallH` near a valley margin
+          for (const h of hits) {
+            if (h.inRakeOverhang && h.ySurf < maxSurf - 0.02) continue
+            if (h.ySurf < wallH - 0.004 && h.ySurf >= maxSurf - 0.34) {
+              best = best === null ? h.yRafterBot : Math.min(best, h.yRafterBot)
+            }
+          }
+        }
+        if (maxSurf <= wallH + 0.1 && !isCoveredByFlatCricket(x, z)) {
+          // Eave birdsmouth band right over top plate: verify outward probe slopes below `wallH` into open air
+          // (distinguishing true exterior eave walls on L/T/U wings from interior twin-gable valley crickets!).
+          for (const h of hits) {
+            if (h.ySurf <= wallH + 0.1 && (Math.abs(h.outX) > 0.1 || Math.abs(h.outZ) > 0.1)) {
+              const ox = x + h.outX * 0.22
+              const oz = z + h.outZ * 0.22
+              const probeSurf = maxTrueSurfAt(ox, oz)
+              if (!isCoveredByFlatCricket(ox, oz) && (probeSurf === null || probeSurf < wallH - 0.015)) {
+                best = best === null ? h.yRafterBot : Math.min(best, h.yRafterBot)
+              }
+            }
+          }
+        }
+      }
+    } else if (overhangShell) {
+      const oy = overhangShell.roofSurfaceY(x, z)
+      if (oy !== null && oy < wallH - 0.005) {
+        best = oy - rafterVertDropM
+      }
+    }
+    if (xShedPlanes.length > 0) {
+      const xy = evalXShedCeilY(x, z, 0.75)
+      if (xy !== null) best = best === null ? xy : Math.min(best, xy)
+    }
+    return best
+  }
+
+  const rafterBottomY = (x: number, z: number): number => {
+    let y = roofYAt(x, z) - rafterVertDropM
+    if (truePitchedPlanes.length > 0) {
+      let maxSurf: number | null = null
+      const hits: Array<{ ySurf: number; yRafterBot: number; inRakeOverhang: boolean }> = []
+      for (const tp of truePitchedPlanes) {
+        const ev = evalTruePlaneAt(tp, x, z)
+        if (ev) {
+          hits.push(ev)
+          if (maxSurf === null || ev.ySurf > maxSurf) maxSurf = ev.ySurf
+        }
+      }
+      if (maxSurf !== null) {
+        const underFlatCricket = isCoveredByFlatCricket(x, z)
+        for (const h of hits) {
+          if (underFlatCricket && h.ySurf < wallH - 0.005) continue
+          if (h.inRakeOverhang && h.ySurf < maxSurf - 0.02) continue
+          if (h.ySurf >= maxSurf - 0.34) {
+            y = Math.min(y, h.yRafterBot)
+          }
+        }
+      }
+    }
+    const expY = explicitOverhangRafterBottomY(x, z)
+    if (expY !== null) y = Math.min(y, expY)
+    return y
+  }
 
   return {
     wallH,
@@ -733,6 +1136,13 @@ export function buildAtticRoofEnvelope(
     eaveY,
     roofYAt,
     rafterBottomY,
+    ...(shell.segments.length > 0 ? { explicitOverhangRafterBottomY } : {}),
+    ...(joistPlanes.length > 0 ? { joistPlanes } : {}),
+    ...(vaultedPolygons.length > 0 ? { vaultedPolygons } : {}),
+    ...(ridgeSpineXs.length > 0 || ridgeSpineZs.length > 0
+      ? { ridgeSpines: { xs: ridgeSpineXs, zs: ridgeSpineZs } }
+      : {}),
+    ...(hasCrossGables ? { hasCrossGables: true } : {}),
   }
 }
 
@@ -807,10 +1217,12 @@ export function pathClearOfRoof(
   ductHalfWidthM = 0,
 ): boolean {
   if (!roof.hasRoofAbove) return true
-  const { bounds, wallH, roofYAt, rafterBottomY } = roof
+  const { bounds, wallH, roofYAt, rafterBottomY, explicitOverhangRafterBottomY } = roof
   const hw = Math.max(0, ductHalfWidthM)
   const useRafter = typeof rafterBottomY === 'function' && !roof.isFlatRoof
   const rafterMargin = useRafter ? Math.max(0.02, clearanceM - 0.16) : clearanceM
+  const hasExplicitOverhang = typeof explicitOverhangRafterBottomY === 'function' && !roof.isFlatRoof
+  const boundsPad = hasExplicitOverhang ? 0.75 : 0.1
   for (let i = 0; i < path.length - 1; i++) {
     const a = path[i]!
     const b = path[i + 1]!
@@ -822,7 +1234,12 @@ export function pathClearOfRoof(
       const px = a[0] + (b[0] - a[0]) * f
       const py = a[1] + (b[1] - a[1]) * f
       const pz = a[2] + (b[2] - a[2]) * f
-      if (px < bounds.minX - 0.1 || px > bounds.maxX + 0.1 || pz < bounds.minZ - 0.1 || pz > bounds.maxZ + 0.1) {
+      if (
+        px < bounds.minX - boundsPad ||
+        px > bounds.maxX + boundsPad ||
+        pz < bounds.minZ - boundsPad ||
+        pz > bounds.maxZ + boundsPad
+      ) {
         continue
       }
       if (py > wallH + 0.05) {
@@ -836,7 +1253,145 @@ export function pathClearOfRoof(
         if (py + halfH > minCeilRoofY - rafterMargin) {
           return false
         }
+      } else if (hasExplicitOverhang && py + halfH > wallH - 0.55) {
+        const evalExp = (qx: number, qz: number): number => {
+          const overY = explicitOverhangRafterBottomY(qx, qz)
+          if (overY !== null) return overY
+          if (py + halfH > wallH - 0.02 && useRafter) {
+            return rafterBottomY(qx, qz)
+          }
+          return Number.POSITIVE_INFINITY
+        }
+        const minExpY =
+          hw > 0.02
+            ? Math.min(
+                evalExp(px, pz),
+                evalExp(px - hw, pz - hw),
+                evalExp(px + hw, pz - hw),
+                evalExp(px - hw, pz + hw),
+                evalExp(px + hw, pz + hw),
+              )
+            : evalExp(px, pz)
+        if (py + halfH > minExpY - rafterMargin) {
+          return false
+        }
       }
+    }
+  }
+  return true
+}
+
+/**
+ * Verify that no horizontal or shallow-diagonal duct segment slices laterally through an explicit
+ * `roof-segment` ceiling-joist structural deck (`[joistBotY, joistTopY]`). Pure vertical risers
+ * (`dHoriz < 0.025m`) are permitted because they pass through `16" OC` joist bays or IRC R802.9
+ * headed ceiling openings.
+ */
+export function pathClearOfCeilingJoists(
+  path: ReadonlyArray<Vec3>,
+  roof: AtticRoofEnvelope | undefined,
+  halfV: number,
+  halfH = 0,
+): boolean {
+  const planes = roof?.joistPlanes
+  if (!planes || planes.length === 0) return true
+  const vaults = roof?.vaultedPolygons
+  const hv = Math.max(0.01, halfV)
+  const hh = Math.max(0, halfH)
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1]!
+    const b = path[i]!
+    const dHoriz = Math.hypot(b[0] - a[0], b[2] - a[2])
+    if (dHoriz < 0.025) continue
+    const segMinY = Math.min(a[1], b[1]) - hv
+    const segMaxY = Math.max(a[1], b[1]) + hv
+    const activePlanes = planes.filter(
+      (jp) => segMaxY > jp.joistBotY - 0.006 && segMinY < jp.joistTopY + 0.006,
+    )
+    if (activePlanes.length === 0) continue
+    const segLen = Math.hypot(dHoriz, b[1] - a[1])
+    const steps = Math.max(2, Math.ceil(segLen / 0.18))
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps
+      const px = a[0] + (b[0] - a[0]) * t
+      const py = a[1] + (b[1] - a[1]) * t
+      const pz = a[2] + (b[2] - a[2]) * t
+      if (vaults && vaults.some((vp) => pointInPolygon2D(px, pz, vp))) continue
+      for (const jp of activePlanes) {
+        if (py + hv <= jp.joistBotY - 0.006 || py - hv >= jp.joistTopY + 0.006) continue
+        const dx = px - jp.px
+        const dz = pz - jp.pz
+        const lx = dx * jp.cosR - dz * jp.sinR
+        const lz = dx * jp.sinR + dz * jp.cosR
+        if (
+          lx >= jp.localMinX - hh &&
+          lx <= jp.localMaxX + hh &&
+          lz >= jp.localMinZ - hh &&
+          lz <= jp.localMaxZ + hh
+        ) {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+export type WallSegmentLike2D = {
+  readonly start: readonly [number, number]
+  readonly end: readonly [number, number]
+}
+
+/**
+ * Verify that on an attic-ducted level (`ceilH > 1.8m`), no horizontal MEP segment (`dHoriz > 0.28m`)
+ * floats exposed in open room air (`minFloorSoffitY < midY < ceilH - 0.025`) farther than `maxWallDistM`
+ * (`0.24m`) from a structural or partition wall (`MEP-HANG-01`).
+ */
+export function pathClearOfOpenRoomHang(
+  path: ReadonlyArray<Vec3>,
+  walls: ReadonlyArray<WallSegmentLike2D> | undefined,
+  ceilH: number,
+  options?: {
+    maxWallDistM?: number
+    minFloorSoffitY?: number
+    footprintContains?: (x: number, z: number) => boolean
+  },
+): boolean {
+  if (!walls || walls.length === 0 || ceilH <= 1.8) return true
+  const maxWallDistM = options?.maxWallDistM ?? 0.24
+  const minFloorSoffitY = options?.minFloorSoffitY ?? 0.115
+  const ceilCutY = ceilH - 0.025
+  const fp = options?.footprintContains
+
+  const minDistToAnyWall = (px: number, pz: number): number => {
+    let best = Number.POSITIVE_INFINITY
+    for (let wi = 0; wi < walls.length; wi++) {
+      const w = walls[wi]!
+      const d = kernelDistancePointToSegment2D(px, pz, w.start[0], w.start[1], w.end[0], w.end[1])
+      if (d < best) {
+        best = d
+        if (best <= maxWallDistM) return best
+      }
+    }
+    return best
+  }
+
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1]!
+    const b = path[i]!
+    const dHoriz = Math.hypot(b[0] - a[0], b[2] - a[2])
+    if (dHoriz <= 0.28) continue
+    const midY = (a[1] + b[1]) * 0.5
+    if (midY <= minFloorSoffitY || midY >= ceilCutY) continue
+    const steps = Math.max(2, Math.ceil(dHoriz / 0.2))
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps
+      const px = a[0] + (b[0] - a[0]) * t
+      const pz = a[2] + (b[2] - a[2]) * t
+      const dWall = minDistToAnyWall(px, pz)
+      if (dWall <= maxWallDistM) continue
+      if (dWall > 1.25 && fp && !fp(px, pz)) continue
+      return false
     }
   }
   return true
@@ -929,6 +1484,7 @@ export function extractHvacObstacles(
       }
     }
 
+    const isFloorToCeilingDedicated = obs.kind === 'electrical-dedicated-space'
     obstacles.push({
       id: obs.id,
       nodeId: obs.nodeId,
@@ -936,13 +1492,19 @@ export function extractHvacObstacles(
       label: obs.label,
       box: {
         minX: obs.aabb.minX,
-        minY: obs.aabb.minY,
+        minY: isFloorToCeilingDedicated ? Math.min(0, obs.aabb.minY) : obs.aabb.minY,
         minZ: obs.aabb.minZ,
         maxX: obs.aabb.maxX,
         maxY: obs.aabb.maxY,
         maxZ: obs.aabb.maxZ,
       },
-      ...(obs.prism ? { prism: obs.prism } : {}),
+      ...(obs.prism
+        ? {
+            prism: isFloorToCeilingDedicated
+              ? { ...obs.prism, yMin: Math.min(0, obs.prism.yMin) }
+              : obs.prism,
+          }
+        : {}),
     })
   }
 
@@ -1317,6 +1879,7 @@ export function routeHvacDuctRun(params: {
   plenumLocation?: 'attic' | 'conditioned-soffit' | 'crawlspace' | 'basement'
   reserveOnCommit?: boolean
   runId?: string
+  skipLayer2Cavity?: boolean
 }): {
   path: Vec3[]
   lengthFt: number
@@ -1339,6 +1902,7 @@ export function routeHvacDuctRun(params: {
     plenumLocation,
     reserveOnCommit,
     runId,
+    skipLayer2Cavity = false,
   } = params
 
   const ductHalfH = typeof ductHalfSpanM === 'number' ? ductHalfSpanM : ductHalfSpanM.horizontal
@@ -1431,9 +1995,9 @@ export function routeHvacDuctRun(params: {
   }
 
   const hasPitchedRoof = Boolean(roofEnvelope?.hasRoofAbove)
-  const roofSoffitY = roofEnvelope ? round2(roofEnvelope.wallH - Math.max(0.12, ductHalfV + 0.1)) : plenumY
+  const rawRoofSoffitY = roofEnvelope ? round2(roofEnvelope.wallH - Math.max(0.12, ductHalfV + 0.1)) : plenumY
   const roofClearMarginM = 0.14
-  const rafterDirectClearM = 0.025
+  const rafterDirectClearM = 0.02
   const enforceTrueAtticFloor = Boolean(
     plenumLocation === 'attic' &&
       hasPitchedRoof &&
@@ -1441,24 +2005,211 @@ export function routeHvacDuctRun(params: {
       !roofEnvelope.isFlatRoof &&
       roofEnvelope.ridgeY >= roofEnvelope.wallH + 0.85,
   )
-  // Top of 2x8 ceiling joists in framing-graph is wallH + 0.172m; keep horizontal attic runs >= wallH + 0.19m + ductHalfV
+  // Top of 2x8 ceiling joists in framing-graph is wallH + 0.172m; use exact joistTopY + 12mm when explicit joistPlanes exist
+  const minExplicitJoistBotY =
+    roofEnvelope?.joistPlanes && roofEnvelope.joistPlanes.length > 0
+      ? Math.min(...roofEnvelope.joistPlanes.map((jp) => jp.joistBotY))
+      : roofEnvelope
+        ? roofEnvelope.wallH - 0.012
+        : plenumY
+  const baseLevelJoistPlanes = roofEnvelope?.joistPlanes?.filter(
+    (jp) => jp.joistBotY <= (roofEnvelope?.wallH ?? 0) + 0.06,
+  )
+  const maxExplicitJoistTopY =
+    baseLevelJoistPlanes && baseLevelJoistPlanes.length > 0
+      ? Math.max(...baseLevelJoistPlanes.map((jp) => jp.joistTopY))
+      : roofEnvelope?.joistPlanes && roofEnvelope.joistPlanes.length > 0
+        ? Math.min(...roofEnvelope.joistPlanes.map((jp) => jp.joistTopY))
+        : roofEnvelope
+          ? roofEnvelope.wallH + 0.19
+          : plenumY
+  const localSafeAboveJoistsY = (qx: number, qz: number): number => {
+    let top = maxExplicitJoistTopY
+    if (roofEnvelope?.joistPlanes) {
+      for (const jp of roofEnvelope.joistPlanes) {
+        const dx = qx - jp.px
+        const dz = qz - jp.pz
+        const lx = dx * jp.cosR - dz * jp.sinR
+        const lz = dx * jp.sinR + dz * jp.cosR
+        if (
+          lx >= jp.localMinX - ductHalfH - 0.05 &&
+          lx <= jp.localMaxX + ductHalfH + 0.05 &&
+          lz >= jp.localMinZ - ductHalfH - 0.05 &&
+          lz <= jp.localMaxZ + ductHalfH + 0.05
+        ) {
+          if (jp.joistTopY > top) top = jp.joistTopY
+        }
+      }
+    }
+    return round2(top + ductHalfV + 0.012)
+  }
+  const trueMaxExplicitJoistTopY =
+    roofEnvelope?.joistPlanes && roofEnvelope.joistPlanes.length > 0
+      ? Math.max(...roofEnvelope.joistPlanes.map((jp) => jp.joistTopY))
+      : maxExplicitJoistTopY
+  const highestAtticJoistSafeY = round2(trueMaxExplicitJoistTopY + ductHalfV + 0.012)
   const atticJoistTopSafeY = roofEnvelope
-    ? round2(roofEnvelope.wallH + 0.19 + ductHalfV + 0.02)
+    ? round2(maxExplicitJoistTopY + ductHalfV + 0.012)
     : plenumY
-  const joistBayHealY = roofEnvelope ? round2(roofEnvelope.wallH + 0.08) : plenumY
-  const fallbackLowY = enforceTrueAtticFloor ? atticJoistTopSafeY : roofSoffitY
+  const belowJoistSoffitY = roofEnvelope
+    ? round2(Math.min(rawRoofSoffitY, minExplicitJoistBotY - ductHalfV - 0.025))
+    : plenumY
+  const roofSoffitY = belowJoistSoffitY
+  const fallbackLowY = enforceTrueAtticFloor ? atticJoistTopSafeY : belowJoistSoffitY
 
   const isRoofOk = (cand: ReadonlyArray<Vec3>): boolean =>
     !hasPitchedRoof || !roofEnvelope
       ? true
       : pathClearOfRoof(cand, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH)
 
+  const isJoistOk = (cand: ReadonlyArray<Vec3>): boolean =>
+    pathClearOfCeilingJoists(cand, roofEnvelope, ductHalfV, ductHalfH)
+
+  const levelWalls: ReadonlyArray<CanonicalWall> | undefined = cavityContext
+    ? cavityContext.anatomy.getWalls(cavityContext.levelId)
+    : undefined
+
+  const isConcealedOk = (cand: ReadonlyArray<Vec3>): boolean =>
+    !enforceTrueAtticFloor || !roofEnvelope || !levelWalls || levelWalls.length === 0
+      ? true
+      : pathClearOfOpenRoomHang(cand, levelWalls, roofEnvelope.wallH, { footprintContains })
+
+  const rafterAt = (px: number, pz: number): number => {
+    if (!roofEnvelope) return Number.POSITIVE_INFINITY
+    if (typeof roofEnvelope.rafterBottomY === 'function' && !roofEnvelope.isFlatRoof) {
+      return ductHalfH > 0.02
+        ? minRafterBottomYOverFootprint(roofEnvelope, px, pz, ductHalfH, ductHalfH)
+        : roofEnvelope.rafterBottomY(px, pz)
+    }
+    const raw =
+      ductHalfH > 0.02
+        ? minRoofYOverFootprint(roofEnvelope, px, pz, ductHalfH, ductHalfH)
+        : roofEnvelope.roofYAt(px, pz)
+    return raw - 0.14
+  }
+
+  const pullInboardCache = new Map<string, { x: number; z: number; clearAtPt: boolean }>()
+  const pullInboardAboveJoists = (
+    pt: Vec3,
+    reqTopClearY: number,
+  ): { x: number; z: number; clearAtPt: boolean } => {
+    if (!roofEnvelope) return { x: pt[0], z: pt[2], clearAtPt: true }
+    const cacheKey = `${Math.round(pt[0] * 100)}|${Math.round(pt[1] * 100)}|${Math.round(pt[2] * 100)}|${Math.round(reqTopClearY * 100)}`
+    const cached = pullInboardCache.get(cacheKey)
+    if (cached) return cached
+
+    const minNeedRafter = reqTopClearY + ductHalfV + rafterDirectClearM
+    if (rafterAt(pt[0], pt[2]) >= minNeedRafter) {
+      const ok = { x: pt[0], z: pt[2], clearAtPt: true }
+      pullInboardCache.set(cacheKey, ok)
+      return ok
+    }
+    const xLo = xzBounds?.minX ?? roofEnvelope.bounds.minX
+    const xHi = xzBounds?.maxX ?? roofEnvelope.bounds.maxX
+    const zLo = xzBounds?.minZ ?? roofEnvelope.bounds.minZ
+    const zHi = xzBounds?.maxZ ?? roofEnvelope.bounds.maxZ
+
+    const stubPenalty = (cx: number, cz: number): number => {
+      if (pt[1] <= 0.36 || !levelWalls || levelWalls.length === 0) return 0
+      const stub: Vec3[] =
+        Math.abs(cx - pt[0]) > 0.02 && Math.abs(cz - pt[2]) > 0.02
+          ? [
+              [pt[0], belowJoistSoffitY, pt[2]],
+              [cx, belowJoistSoffitY, pt[2]],
+              [cx, belowJoistSoffitY, cz],
+            ]
+          : [
+              [pt[0], belowJoistSoffitY, pt[2]],
+              [cx, belowJoistSoffitY, cz],
+            ]
+      if (pathClearOfOpenRoomHang(stub, levelWalls, roofEnvelope.wallH, { footprintContains })) return 0
+      if (Math.abs(cx - pt[0]) > 0.02 && Math.abs(cz - pt[2]) > 0.02) {
+        const stubAlt: Vec3[] = [
+          [pt[0], belowJoistSoffitY, pt[2]],
+          [pt[0], belowJoistSoffitY, cz],
+          [cx, belowJoistSoffitY, cz],
+        ]
+        if (pathClearOfOpenRoomHang(stubAlt, levelWalls, roofEnvelope.wallH, { footprintContains })) return 0
+      }
+      return 30
+    }
+
+    let bestPt: { x: number; z: number } | null = null
+    let bestCost = Number.POSITIVE_INFINITY
+    const steps = 32
+    // 1. Try 1D axial shifts along Z (at fixed X) AND along X (at fixed Z) so cross-gables on L/T/U roofs resolve with 1 bend!
+    for (let s = 0; s <= steps; s++) {
+      const candZ = round2(zLo + ((zHi - zLo) * s) / steps)
+      const dzCost = Math.abs(candZ - pt[2])
+      if (dzCost < bestCost && (!footprintContains || footprintContains(pt[0], candZ)) && rafterAt(pt[0], candZ) >= minNeedRafter) {
+        const cost = dzCost + stubPenalty(pt[0], candZ)
+        if (cost < bestCost) {
+          bestCost = cost
+          bestPt = { x: pt[0], z: candZ }
+        }
+      }
+      const candX = round2(xLo + ((xHi - xLo) * s) / steps)
+      const dxCost = Math.abs(candX - pt[0])
+      if (dxCost < bestCost && (!footprintContains || footprintContains(candX, pt[2])) && rafterAt(candX, pt[2]) >= minNeedRafter) {
+        const cost = dxCost + stubPenalty(candX, pt[2])
+        if (cost < bestCost) {
+          bestCost = cost
+          bestPt = { x: candX, z: pt[2] }
+        }
+      }
+    }
+    if (bestPt !== null) {
+      const res = { x: bestPt.x, z: bestPt.z, clearAtPt: false }
+      pullInboardCache.set(cacheKey, res)
+      return res
+    }
+    // 2. Fallback 2D grid search across building footprint for hip corners / diagonal wings
+    const gridSteps = 12
+    for (let ix = 1; ix < gridSteps; ix++) {
+      const cx = round2(xLo + ((xHi - xLo) * ix) / gridSteps)
+      for (let iz = 1; iz < gridSteps; iz++) {
+        const cz = round2(zLo + ((zHi - zLo) * iz) / gridSteps)
+        const baseD = Math.hypot(cx - pt[0], cz - pt[2])
+        if (baseD >= bestCost) continue
+        if (footprintContains && !footprintContains(cx, cz)) continue
+        if (rafterAt(cx, cz) >= minNeedRafter) {
+          const cost = baseD + stubPenalty(cx, cz)
+          if (cost < bestCost) {
+            bestCost = cost
+            bestPt = { x: cx, z: cz }
+          }
+        }
+      }
+    }
+    if (bestPt !== null) {
+      const res = { x: bestPt.x, z: bestPt.z, clearAtPt: false }
+      pullInboardCache.set(cacheKey, res)
+      return res
+    }
+    const hipMidX = (xLo + xHi) / 2
+    const hipMidZ = (zLo + zHi) / 2
+    let cx = pt[0]
+    let cz = pt[2]
+    for (let k = 0; k < 16; k++) {
+      if (rafterAt(cx, cz) >= minNeedRafter) break
+      cx = round2(cx + (hipMidX - cx) * 0.25)
+      cz = round2(cz + (hipMidZ - cz) * 0.25)
+    }
+    const res = { x: cx, z: cz, clearAtPt: false }
+    pullInboardCache.set(cacheKey, res)
+    return res
+  }
+
+  const atticFallbackCache = new Map<number, Vec3[]>()
+
   const stepUnderRoof = (pts: Vec3[], y: number): Vec3[] => {
     if (!hasPitchedRoof || !roofEnvelope || y <= roofEnvelope.wallH + 0.05) return pts
     if (
       pathClearOfRoof(pts, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+      pathClearOfCeilingJoists(pts, roofEnvelope, ductHalfV, ductHalfH) &&
       (!enforceTrueAtticFloor ||
-        pts.every((p, idx) => idx === 0 || idx === pts.length - 1 || p[1] >= atticJoistTopSafeY - 0.01))
+        (pts.every((p, idx) => idx === 0 || idx === pts.length - 1 || p[1] >= atticJoistTopSafeY - 0.01) &&
+          isConcealedOk(pts)))
     ) {
       return pts
     }
@@ -1470,19 +2221,6 @@ export function routeHvacDuctRun(params: {
     const fromPerp = alongX ? from[2] : from[0]
     const toPerp = alongX ? to[2] : to[0]
 
-    const rafterAt = (px: number, pz: number): number => {
-      if (typeof roofEnvelope.rafterBottomY === 'function' && !roofEnvelope.isFlatRoof) {
-        return ductHalfH > 0.02
-          ? minRafterBottomYOverFootprint(roofEnvelope, px, pz, ductHalfH, ductHalfH)
-          : roofEnvelope.rafterBottomY(px, pz)
-      }
-      const raw =
-        ductHalfH > 0.02
-          ? minRoofYOverFootprint(roofEnvelope, px, pz, ductHalfH, ductHalfH)
-          : roofEnvelope.roofYAt(px, pz)
-      return raw - 0.14
-    }
-
     const safeEndY = (pt: Vec3): number => {
       const cap = rafterAt(pt[0], pt[2]) - ductHalfV - rafterDirectClearM
       const safeCap = Math.floor((cap - 0.005) * 100) / 100
@@ -1490,143 +2228,407 @@ export function routeHvacDuctRun(params: {
         if (safeCap >= atticJoistTopSafeY) {
           return Math.max(atticJoistTopSafeY, Math.min(y, safeCap))
         }
-        if (safeCap >= roofEnvelope.wallH + 0.02) {
-          return Math.min(joistBayHealY, safeCap)
-        }
-        return Math.min(y, Math.max(Math.min(pt[1], roofSoffitY), safeCap))
+        return Math.min(y, Math.min(belowJoistSoffitY, safeCap))
       }
-      if (cap <= roofEnvelope.wallH + 0.05) return Math.min(y, roofSoffitY)
+      if (cap <= roofEnvelope.wallH + 0.05) return Math.min(y, belowJoistSoffitY)
       return Math.min(y, safeCap)
     }
 
     const fromSafeY = safeEndY(from)
     const toSafeY = safeEndY(to)
 
-    const pullInboardAboveJoists = (
-      pt: Vec3,
-      reqTopClearY: number,
-    ): { x: number; z: number; clearAtPt: boolean } => {
-      const minNeedRafter = reqTopClearY + ductHalfV + rafterDirectClearM
-      if (rafterAt(pt[0], pt[2]) >= minNeedRafter) {
-        return { x: pt[0], z: pt[2], clearAtPt: true }
-      }
-      const pMin = alongX
-        ? (xzBounds?.minZ ?? roofEnvelope.bounds.minZ)
-        : (xzBounds?.minX ?? roofEnvelope.bounds.minX)
-      const pMax = alongX
-        ? (xzBounds?.maxZ ?? roofEnvelope.bounds.maxZ)
-        : (xzBounds?.maxX ?? roofEnvelope.bounds.maxX)
-      const ptPerp = alongX ? pt[2] : pt[0]
-      const hipMidAlong = alongX
-        ? (roofEnvelope.bounds.minX + roofEnvelope.bounds.maxX) / 2
-        : (roofEnvelope.bounds.minZ + roofEnvelope.bounds.maxZ) / 2
-
-      let bestPerp: number | null = null
-      let bestDist = Number.POSITIVE_INFINITY
-      const steps = 32
-      for (let s = 0; s <= steps; s++) {
-        const candPerp = round2(pMin + ((pMax - pMin) * s) / steps)
-        const sx = alongX ? pt[0] : candPerp
-        const sz = alongX ? candPerp : pt[2]
-        if (rafterAt(sx, sz) >= minNeedRafter) {
-          const d = Math.abs(candPerp - ptPerp)
-          if (d < bestDist) {
-            bestDist = d
-            bestPerp = candPerp
+    const dipValleySegments = (rawCand: ReadonlyArray<Vec3>): Vec3[] => {
+      const out: Vec3[] = [rawCand[0]!]
+      for (let idx = 1; idx < rawCand.length; idx++) {
+        const a = rawCand[idx - 1]!
+        const b = rawCand[idx]!
+        const dh = Math.hypot(b[0] - a[0], b[2] - a[2])
+        if (
+          dh > 0.3 &&
+          Math.abs(b[1] - a[1]) < 0.02 &&
+          a[1] >= atticJoistTopSafeY - 0.01 &&
+          !pathClearOfRoof([a, b], roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH)
+        ) {
+          const steps = Math.max(8, Math.ceil(dh / 0.15))
+          const reqRafterY = a[1] + ductHalfV + rafterDirectClearM + 0.03
+          const badIntervals: Array<[number, number]> = []
+          let curStart = -1
+          for (let s = 0; s <= steps; s++) {
+            const f = s / steps
+            const px = a[0] + (b[0] - a[0]) * f
+            const pz = a[2] + (b[2] - a[2]) * f
+            const isBad = rafterAt(px, pz) < reqRafterY
+            if (isBad) {
+              if (curStart < 0) curStart = s
+            } else if (curStart >= 0) {
+              badIntervals.push([curStart, s - 1])
+              curStart = -1
+            }
+          }
+          if (curStart >= 0) badIntervals.push([curStart, steps])
+          if (badIntervals.length > 0) {
+            const merged: Array<[number, number]> = []
+            for (const [i0, i1] of badIntervals) {
+              const pad0 = Math.max(0, i0 - 2)
+              const pad1 = Math.min(steps, i1 + 2)
+              const last = merged[merged.length - 1]
+              if (last && pad0 <= last[1] + 2) {
+                last[1] = Math.max(last[1], pad1)
+              } else {
+                merged.push([pad0, pad1])
+              }
+            }
+            for (const [m0, m1] of merged) {
+              const t0 = m0 / steps
+              const t1 = m1 / steps
+              const p0x = round2(a[0] + (b[0] - a[0]) * t0)
+              const p0z = round2(a[2] + (b[2] - a[2]) * t0)
+              const p1x = round2(a[0] + (b[0] - a[0]) * t1)
+              const p1z = round2(a[2] + (b[2] - a[2]) * t1)
+              if (t0 > 0.01) out.push([p0x, a[1], p0z])
+              out.push([p0x, belowJoistSoffitY, p0z])
+              out.push([p1x, belowJoistSoffitY, p1z])
+              if (t1 < 0.99) out.push([p1x, a[1], p1z])
+            }
+            out.push(b)
+            continue
           }
         }
+        out.push(b)
       }
-      if (bestPerp !== null) {
-        return {
-          x: alongX ? pt[0] : bestPerp,
-          z: alongX ? bestPerp : pt[2],
-          clearAtPt: false,
-        }
-      }
-      let cx = pt[0]
-      let cz = pt[2]
-      for (let k = 0; k < 16; k++) {
-        if (rafterAt(cx, cz) >= minNeedRafter) break
-        cx = round2(cx + ((alongX ? hipMidAlong : roofEnvelope.center) - cx) * 0.25)
-        cz = round2(cz + ((alongX ? roofEnvelope.center : hipMidAlong) - cz) * 0.25)
-        if (xzBounds) {
-          cx = Math.max(xzBounds.minX, Math.min(xzBounds.maxX, cx))
-          cz = Math.max(xzBounds.minZ, Math.min(xzBounds.maxZ, cz))
-        }
-      }
-      return { x: cx, z: cz, clearAtPt: false }
+      return cleanPath(out)
     }
 
     const buildAtticAboveJoistFallback = (cruiseY: number): Vec3[] => {
       const effY = Math.max(atticJoistTopSafeY, cruiseY)
-      const fInb = pullInboardAboveJoists(from, atticJoistTopSafeY)
-      const tInb = pullInboardAboveJoists(to, atticJoistTopSafeY)
-      const fRun = pullInboardAboveJoists([fInb.x, effY, fInb.z], effY)
-      const tRun = pullInboardAboveJoists([tInb.x, effY, tInb.z], effY)
-      const seq: Vec3[] = [from]
-      if (!fInb.clearAtPt) {
-        seq.push([from[0], joistBayHealY, from[2]])
-        if (alongX) {
-          seq.push([from[0], joistBayHealY, fInb.z])
-          if (Math.abs(fInb.x - from[0]) > 0.02) {
-            seq.push([from[0], atticJoistTopSafeY, fInb.z])
-            seq.push([fInb.x, atticJoistTopSafeY, fInb.z])
+      const fbKey = Math.round(effY * 100)
+      const cachedFb = atticFallbackCache.get(fbKey)
+      if (cachedFb) return cachedFb
+
+      const buildCandidatesForCruise = (cY: number): Vec3[][] => {
+        const fBaseY = localSafeAboveJoistsY(from[0], from[2])
+        const tBaseY = localSafeAboveJoistsY(to[0], to[2])
+        const fInb = pullInboardAboveJoists(from, fBaseY)
+        const tInb = pullInboardAboveJoists(to, tBaseY)
+        const fInbY = Math.max(fBaseY, localSafeAboveJoistsY(fInb.x, fInb.z))
+        const tInbY = Math.max(tBaseY, localSafeAboveJoistsY(tInb.x, tInb.z))
+        const fRun = pullInboardAboveJoists([fInb.x, Math.max(cY, fInbY), fInb.z], Math.max(cY, fInbY))
+        const tRun = pullInboardAboveJoists([tInb.x, Math.max(cY, tInbY), tInb.z], Math.max(cY, tInbY))
+        const effCruiseY = Math.max(
+          cY,
+          fInbY,
+          tInbY,
+          localSafeAboveJoistsY(fRun.x, fRun.z),
+          localSafeAboveJoistsY(tRun.x, tRun.z),
+        )
+
+        const buildPrefix = (): Vec3[] => {
+          const pre: Vec3[] = [from]
+          if (!fInb.clearAtPt) {
+            const fLatY =
+              from[1] <= 0.36
+                ? round2(Math.max(0.08, Math.min(0.11, from[1])))
+                : Math.min(belowJoistSoffitY, fromSafeY)
+            pre.push([from[0], fLatY, from[2]])
+            if (Math.abs(fInb.x - from[0]) > 0.02 && Math.abs(fInb.z - from[2]) > 0.02) {
+              const cA: Vec3 = [fInb.x, fLatY, from[2]]
+              const cB: Vec3 = [from[0], fLatY, fInb.z]
+              const preferB =
+                fLatY > 0.12 &&
+                levelWalls &&
+                !pathClearOfOpenRoomHang([[from[0], fLatY, from[2]], cA, [fInb.x, fLatY, fInb.z]], levelWalls, roofEnvelope.wallH) &&
+                pathClearOfOpenRoomHang([[from[0], fLatY, from[2]], cB, [fInb.x, fLatY, fInb.z]], levelWalls, roofEnvelope.wallH)
+              pre.push(preferB ? cB : cA)
+            }
+            pre.push([fInb.x, fLatY, fInb.z])
+            pre.push([fInb.x, fInbY, fInb.z])
           } else {
-            seq.push([fInb.x, atticJoistTopSafeY, fInb.z])
+            pre.push([from[0], Math.max(fBaseY, fromSafeY), from[2]])
           }
-        } else {
-          seq.push([fInb.x, joistBayHealY, from[2]])
-          if (Math.abs(fInb.z - from[2]) > 0.02) {
-            seq.push([fInb.x, atticJoistTopSafeY, from[2]])
-            seq.push([fInb.x, atticJoistTopSafeY, fInb.z])
+          if (Math.hypot(fRun.x - fInb.x, fRun.z - fInb.z) > 0.02) {
+            pre.push([fInb.x, fInbY, fInb.z])
+            if (Math.abs(fRun.x - fInb.x) > 0.02 && Math.abs(fRun.z - fInb.z) > 0.02) {
+              pre.push([fRun.x, fInbY, fInb.z])
+            }
+            pre.push([fRun.x, fInbY, fRun.z])
+          }
+          pre.push([fRun.x, effCruiseY, fRun.z])
+          return pre
+        }
+
+        const buildSuffix = (): Vec3[] => {
+          const suf: Vec3[] = [[tRun.x, effCruiseY, tRun.z]]
+          if (Math.hypot(tRun.x - tInb.x, tRun.z - tInb.z) > 0.02) {
+            suf.push([tRun.x, tInbY, tRun.z])
+            if (Math.abs(tRun.x - tInb.x) > 0.02 && Math.abs(tRun.z - tInb.z) > 0.02) {
+              suf.push([tInb.x, tInbY, tRun.z])
+            }
+            suf.push([tInb.x, tInbY, tInb.z])
+          }
+          if (!tInb.clearAtPt) {
+            const tLatY =
+              to[1] <= 0.36
+                ? round2(Math.max(0.08, Math.min(0.11, to[1])))
+                : Math.min(belowJoistSoffitY, toSafeY)
+            suf.push([tInb.x, tInbY, tInb.z])
+            suf.push([tInb.x, tLatY, tInb.z])
+            if (Math.abs(to[0] - tInb.x) > 0.02 && Math.abs(to[2] - tInb.z) > 0.02) {
+              const cA: Vec3 = [to[0], tLatY, tInb.z]
+              const cB: Vec3 = [tInb.x, tLatY, to[2]]
+              const preferB =
+                tLatY > 0.12 &&
+                levelWalls &&
+                !pathClearOfOpenRoomHang([[tInb.x, tLatY, tInb.z], cA, [to[0], tLatY, to[2]]], levelWalls, roofEnvelope.wallH) &&
+                pathClearOfOpenRoomHang([[tInb.x, tLatY, tInb.z], cB, [to[0], tLatY, to[2]]], levelWalls, roofEnvelope.wallH)
+              suf.push(preferB ? cB : cA)
+            }
+            suf.push([to[0], tLatY, to[2]])
           } else {
-            seq.push([fInb.x, atticJoistTopSafeY, fInb.z])
+            suf.push([to[0], Math.max(tBaseY, toSafeY), to[2]])
+          }
+          suf.push(to)
+          return suf
+        }
+
+        const pre = buildPrefix()
+        const suf = buildSuffix()
+        const midA: Vec3 = [tRun.x, effCruiseY, fRun.z]
+        const midB: Vec3 = [fRun.x, effCruiseY, tRun.z]
+        const list: Vec3[][] = [
+          cleanPath([...pre, alongX ? midA : midB, ...suf]),
+          cleanPath([...pre, alongX ? midB : midA, ...suf]),
+        ]
+        const bxLo = xzBounds?.minX ?? roofEnvelope.bounds.minX
+        const bxHi = xzBounds?.maxX ?? roofEnvelope.bounds.maxX
+        const bzLo = xzBounds?.minZ ?? roofEnvelope.bounds.minZ
+        const bzHi = xzBounds?.maxZ ?? roofEnvelope.bounds.maxZ
+        const midRidgeX = round2((bxLo + bxHi) * 0.5)
+        const midRidgeZ = round2((bzLo + bzHi) * 0.5)
+
+        const candBridgeXs: number[] = [midRidgeX]
+        const candBridgeZs: number[] = [midRidgeZ]
+        const pushBridge = (arr: number[], v: number, lo: number, hi: number) => {
+          if (v < lo + 0.15 || v > hi - 0.15) return
+          const rv = round2(v)
+          if (!arr.some((e) => Math.abs(e - rv) < 0.2)) arr.push(rv)
+        }
+        if (roofEnvelope.ridgeSpines?.xs) {
+          for (const rx of roofEnvelope.ridgeSpines.xs) {
+            pushBridge(candBridgeXs, rx, bxLo, bxHi)
+            pushBridge(candBridgeXs, rx + 0.72, bxLo, bxHi)
+            pushBridge(candBridgeXs, rx - 0.72, bxLo, bxHi)
+            pushBridge(candBridgeXs, rx + 1.15, bxLo, bxHi)
+            pushBridge(candBridgeXs, rx - 1.15, bxLo, bxHi)
           }
         }
-      } else {
-        seq.push([from[0], Math.max(atticJoistTopSafeY, fromSafeY), from[2]])
-      }
-      if (Math.hypot(fRun.x - fInb.x, fRun.z - fInb.z) > 0.02) {
-        seq.push([fInb.x, atticJoistTopSafeY, fInb.z])
-        if (Math.abs(fRun.x - fInb.x) > 0.02 && Math.abs(fRun.z - fInb.z) > 0.02) {
-          seq.push([fRun.x, atticJoistTopSafeY, fInb.z])
-        }
-        seq.push([fRun.x, atticJoistTopSafeY, fRun.z])
-      }
-      seq.push([fRun.x, effY, fRun.z])
-      if (alongX) {
-        seq.push([tRun.x, effY, fRun.z])
-      } else {
-        seq.push([fRun.x, effY, tRun.z])
-      }
-      seq.push([tRun.x, effY, tRun.z])
-      if (Math.hypot(tRun.x - tInb.x, tRun.z - tInb.z) > 0.02) {
-        seq.push([tRun.x, atticJoistTopSafeY, tRun.z])
-        if (Math.abs(tRun.x - tInb.x) > 0.02 && Math.abs(tRun.z - tInb.z) > 0.02) {
-          seq.push([tInb.x, atticJoistTopSafeY, tRun.z])
-        }
-        seq.push([tInb.x, atticJoistTopSafeY, tInb.z])
-      }
-      if (!tInb.clearAtPt) {
-        seq.push([tInb.x, atticJoistTopSafeY, tInb.z])
-        if (alongX) {
-          if (Math.abs(to[0] - tInb.x) > 0.02) {
-            seq.push([to[0], atticJoistTopSafeY, tInb.z])
+        if (roofEnvelope.ridgeSpines?.zs) {
+          for (const rz of roofEnvelope.ridgeSpines.zs) {
+            pushBridge(candBridgeZs, rz, bzLo, bzHi)
+            pushBridge(candBridgeZs, rz + 0.72, bzLo, bzHi)
+            pushBridge(candBridgeZs, rz - 0.72, bzLo, bzHi)
+            pushBridge(candBridgeZs, rz + 1.15, bzLo, bzHi)
+            pushBridge(candBridgeZs, rz - 1.15, bzLo, bzHi)
           }
-          seq.push([to[0], joistBayHealY, tInb.z])
-          seq.push([to[0], joistBayHealY, to[2]])
-        } else {
-          if (Math.abs(to[2] - tInb.z) > 0.02) {
-            seq.push([tInb.x, atticJoistTopSafeY, to[2]])
-          }
-          seq.push([tInb.x, joistBayHealY, to[2]])
-          seq.push([to[0], joistBayHealY, to[2]])
         }
-      } else {
-        seq.push([to[0], Math.max(atticJoistTopSafeY, toSafeY), to[2]])
+        if (interiorCorridorSpines?.xs) {
+          for (const sx of interiorCorridorSpines.xs.slice(0, 6)) pushBridge(candBridgeXs, sx, bxLo, bxHi)
+        }
+        if (interiorCorridorSpines?.zs) {
+          for (const sz of interiorCorridorSpines.zs.slice(0, 6)) pushBridge(candBridgeZs, sz, bzLo, bzHi)
+        }
+        const midFZ = (fRun.z + tRun.z) * 0.5
+        const midFX = (fRun.x + tRun.x) * 0.5
+        candBridgeXs.sort(
+          (a, b) =>
+            Math.min(rafterAt(b, fRun.z), rafterAt(b, midFZ), rafterAt(b, tRun.z)) -
+            Math.min(rafterAt(a, fRun.z), rafterAt(a, midFZ), rafterAt(a, tRun.z)),
+        )
+        candBridgeZs.sort(
+          (a, b) =>
+            Math.min(rafterAt(fRun.x, b), rafterAt(midFX, b), rafterAt(tRun.x, b)) -
+            Math.min(rafterAt(fRun.x, a), rafterAt(midFX, a), rafterAt(tRun.x, a)),
+        )
+        for (const sx of candBridgeXs.slice(0, 8)) {
+          const bridgeY = Math.max(
+            effCruiseY,
+            localSafeAboveJoistsY(sx, fRun.z),
+            localSafeAboveJoistsY(sx, midFZ),
+            localSafeAboveJoistsY(sx, tRun.z),
+          )
+          list.push(cleanPath([...pre, [fRun.x, bridgeY, fRun.z], [sx, bridgeY, fRun.z], [sx, bridgeY, tRun.z], [tRun.x, bridgeY, tRun.z], ...suf]))
+          if (highestAtticJoistSafeY > bridgeY + 0.04) {
+            const hiY = highestAtticJoistSafeY
+            list.push(cleanPath([...pre, [fRun.x, hiY, fRun.z], [sx, hiY, fRun.z], [sx, hiY, tRun.z], [tRun.x, hiY, tRun.z], ...suf]))
+          }
+        }
+        for (const sz of candBridgeZs.slice(0, 8)) {
+          const bridgeY = Math.max(
+            effCruiseY,
+            localSafeAboveJoistsY(fRun.x, sz),
+            localSafeAboveJoistsY(midFX, sz),
+            localSafeAboveJoistsY(tRun.x, sz),
+          )
+          list.push(cleanPath([...pre, [fRun.x, bridgeY, fRun.z], [fRun.x, bridgeY, sz], [tRun.x, bridgeY, sz], [tRun.x, bridgeY, tRun.z], ...suf]))
+          if (highestAtticJoistSafeY > bridgeY + 0.04) {
+            const hiY = highestAtticJoistSafeY
+            list.push(cleanPath([...pre, [fRun.x, hiY, fRun.z], [fRun.x, hiY, sz], [tRun.x, hiY, sz], [tRun.x, hiY, tRun.z], ...suf]))
+          }
+        }
+        // Cross-gable T-bridge (Z-ridge -> X-ridge -> Z-ridge, e.g. Z=-8.45 -> X=5.4 -> Z=-3.2) when endpoints sit in separate intersecting gables!
+        const topRX = (roofEnvelope.ridgeSpines?.xs ?? []).slice(0, 2)
+        const topRZ = (roofEnvelope.ridgeSpines?.zs ?? []).slice(0, 2)
+        const floorToY =
+          !tInb.clearAtPt && to[1] <= 0.36 ? round2(Math.max(0.08, Math.min(0.11, to[1]))) : null
+        const floorFromY =
+          !fInb.clearAtPt && from[1] <= 0.36 ? round2(Math.max(0.08, Math.min(0.11, from[1]))) : null
+        for (const rx of topRX) {
+          for (const rz of topRZ) {
+            const tBridgeY = Math.max(
+              effCruiseY,
+              localSafeAboveJoistsY(rx, rz),
+              localSafeAboveJoistsY(rx, tRun.z),
+              localSafeAboveJoistsY(fRun.x, rz),
+            )
+            const emitTBridge = (rxUse: number) => {
+              const zNeck =
+                Math.abs(fRun.z - rz) > 4.2 ? round2(rz + Math.sign(fRun.z - rz) * 3.6) : null
+              if (zNeck !== null && floorToY !== null) {
+                list.push(
+                  cleanPath([
+                    ...pre,
+                    [fRun.x, tBridgeY, fRun.z],
+                    [fRun.x, tBridgeY, zNeck],
+                    [rxUse, tBridgeY, zNeck],
+                    [rxUse, tBridgeY, rz],
+                    [to[0], tBridgeY, rz],
+                    [to[0], floorToY, rz],
+                    [to[0], floorToY, to[2]],
+                    to,
+                  ]),
+                )
+              }
+              list.push(cleanPath([...pre, [fRun.x, tBridgeY, fRun.z], [fRun.x, tBridgeY, rz], [rxUse, tBridgeY, rz], [rxUse, tBridgeY, tRun.z], [tRun.x, tBridgeY, tRun.z], ...suf]))
+              list.push(cleanPath([...pre, [fRun.x, tBridgeY, fRun.z], [rxUse, tBridgeY, fRun.z], [rxUse, tBridgeY, rz], [tRun.x, tBridgeY, rz], [tRun.x, tBridgeY, tRun.z], ...suf]))
+              if (floorToY !== null) {
+                list.push(
+                  cleanPath([
+                    ...pre,
+                    [fRun.x, tBridgeY, fRun.z],
+                    [rxUse, tBridgeY, fRun.z],
+                    [rxUse, tBridgeY, rz],
+                    [to[0], tBridgeY, rz],
+                    [to[0], floorToY, rz],
+                    [to[0], floorToY, to[2]],
+                    to,
+                  ]),
+                )
+              }
+              if (floorFromY !== null) {
+                list.push(
+                  cleanPath([
+                    from,
+                    [from[0], floorFromY, from[2]],
+                    [from[0], floorFromY, rz],
+                    [from[0], tBridgeY, rz],
+                    [rxUse, tBridgeY, rz],
+                    [rxUse, tBridgeY, tRun.z],
+                    [tRun.x, tBridgeY, tRun.z],
+                    ...suf,
+                  ]),
+                )
+              }
+            }
+            emitTBridge(rx)
+            for (const off of [0.78, -0.78]) {
+              const rxo = round2(rx + off)
+              if (rxo > bxLo + 0.2 && rxo < bxHi - 0.2) {
+                emitTBridge(rxo)
+              }
+            }
+          }
+        }
+        return list
       }
-      seq.push(to)
-      return cleanPath(seq)
+
+      const isFallbackClear = (c: ReadonlyArray<Vec3>): boolean =>
+        pathClearOfRoof(c, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+        pathClearOfCeilingJoists(c, roofEnvelope, ductHalfV, ductHalfH) &&
+        (!footprintContains || !pathCrossesOutdoorVoid(c, footprintContains, 0.5))
+
+      const cacheAndReturn = (res: Vec3[]): Vec3[] => {
+        atticFallbackCache.set(fbKey, res)
+        return res
+      }
+
+      const isConcealedAndClear = (c: ReadonlyArray<Vec3>): boolean =>
+        isFallbackClear(c) && isConcealedOk(c)
+
+      const cruiseTiers = dedupYs([
+        ...(effY > atticJoistTopSafeY + 0.025 ? [effY] : []),
+        ...(highestAtticJoistSafeY > atticJoistTopSafeY + 0.025 && highestAtticJoistSafeY > effY + 0.025
+          ? [highestAtticJoistSafeY]
+          : []),
+        atticJoistTopSafeY,
+      ])
+      let firstClearConcealed: Vec3[] | null = null
+      let firstClashFreeAny: Vec3[] | null = null
+      let firstClearAny: Vec3[] | null = null
+      let firstRawCands: Vec3[][] | null = null
+      const seenFbKeys = new Set<string>()
+      for (const tierY of cruiseTiers) {
+        const cands = buildCandidatesForCruise(tierY)
+        if (!firstRawCands) firstRawCands = cands
+        for (const c of cands) {
+          const fk = pathKey(c)
+          if (seenFbKeys.has(fk)) continue
+          seenFbKeys.add(fk)
+          if (isFallbackClear(c)) {
+            const clashFree = checkClashes(c).length <= irreducibleEndpointClashes
+            const conc = isConcealedOk(c)
+            if (clashFree && conc) return cacheAndReturn(c)
+            if (conc && !firstClearConcealed) firstClearConcealed = c
+            if (clashFree && !firstClashFreeAny) firstClashFreeAny = c
+            if (!firstClearAny) firstClearAny = c
+          }
+        }
+      }
+      if (firstClearConcealed) return cacheAndReturn(firstClearConcealed)
+      if (firstClashFreeAny) return cacheAndReturn(firstClashFreeAny)
+      if (firstClearAny) return cacheAndReturn(firstClearAny)
+
+      const dipValleyIfNeeded = (raw: ReadonlyArray<Vec3>): Vec3[] | null => {
+        const dipped = dipValleySegments(raw)
+        if (!isFallbackClear(dipped)) return null
+        return dipped
+      }
+
+      for (const raw of (firstRawCands ?? []).slice(0, 6)) {
+        const dipped = dipValleyIfNeeded(raw)
+        if (dipped) {
+          const clashFree = checkClashes(dipped).length <= irreducibleEndpointClashes
+          const conc = isConcealedOk(dipped)
+          if (clashFree && conc) return cacheAndReturn(dipped)
+          if (conc && !firstClearConcealed) firstClearConcealed = dipped
+          if (clashFree && !firstClashFreeAny) firstClashFreeAny = dipped
+          if (!firstClearAny) firstClearAny = dipped
+        }
+      }
+      void isConcealedAndClear
+      if (firstClearConcealed) return cacheAndReturn(firstClearConcealed)
+      if (firstClashFreeAny) return cacheAndReturn(firstClashFreeAny)
+      if (firstClearAny) return cacheAndReturn(firstClearAny)
+
+      // If no high-attic corridor can clear a low multi-gable / hip roof, drop cleanly below the ceiling-joist soffit
+      const soffitFallback = cleanPath([
+        from,
+        [from[0], belowJoistSoffitY, from[2]],
+        alongX ? [to[0], belowJoistSoffitY, from[2]] : [from[0], belowJoistSoffitY, to[2]],
+        [to[0], belowJoistSoffitY, to[2]],
+        to,
+      ])
+      if (isFallbackClear(soffitFallback)) return cacheAndReturn(soffitFallback)
+
+      return cacheAndReturn(firstRawCands?.[0] ?? [from, to])
     }
 
     const buildDroppedPath = (rawPts: Vec3[], effTargetY: number): Vec3[] => {
@@ -1657,20 +2659,28 @@ export function routeHvacDuctRun(params: {
     const dropToSoffit = (rawPts: Vec3[], targetY: number): Vec3[] => {
       if (enforceTrueAtticFloor) {
         const atticPath = buildAtticAboveJoistFallback(Math.max(atticJoistTopSafeY, targetY))
-        if (pathClearOfRoof(atticPath, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH)) {
+        const atticClear =
+          pathClearOfRoof(atticPath, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+          pathClearOfCeilingJoists(atticPath, roofEnvelope, ductHalfV, ductHalfH)
+        if (atticClear) {
           return atticPath
         }
-        const soffitCand = buildDroppedPath(rawPts, Math.min(targetY, roofSoffitY))
-        if (
-          checkClashes(soffitCand).length === 0 &&
-          pathClearOfRoof(soffitCand, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH)
-        ) {
+        const soffitCand = buildDroppedPath(rawPts, Math.min(targetY, belowJoistSoffitY))
+        const soffitClear =
+          pathClearOfRoof(soffitCand, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+          pathClearOfCeilingJoists(soffitCand, roofEnvelope, ductHalfV, ductHalfH)
+        if (soffitClear && checkClashes(soffitCand).length <= irreducibleEndpointClashes) {
           return soffitCand
         }
-        const atticDropCand = buildDroppedPath(rawPts, targetY)
-        return checkClashes(atticPath).length <= checkClashes(atticDropCand).length ? atticPath : atticDropCand
+        if (soffitClear && !atticClear) {
+          return soffitCand
+        }
+        const atticDropCand = buildDroppedPath(rawPts, belowJoistSoffitY)
+        return checkClashes(atticPath).length <= checkClashes(atticDropCand).length && atticClear
+          ? atticPath
+          : atticDropCand
       }
-      return buildDroppedPath(rawPts, targetY)
+      return buildDroppedPath(rawPts, Math.min(targetY, belowJoistSoffitY))
     }
 
     // Check whether the geometric centerline has attic headroom at y; on twin-gable / multi-ridge roofs
@@ -1721,20 +2731,10 @@ export function routeHvacDuctRun(params: {
           const endWingPt: Vec3 = alongX ? [to[0], y, tLocal] : [tLocal, y, to[2]]
           const crossSeg: Vec3[] = [midCorner, endWingPt]
           if (!pathClearOfRoof(crossSeg, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH)) {
-            const valleyDipY = pathClearOfRoof(
-              [
-                [midCorner[0], fallbackLowY, midCorner[2]],
-                [endWingPt[0], fallbackLowY, endWingPt[2]],
-              ],
-              roofEnvelope,
-              ductHalfV,
-              roofClearMarginM,
-              ductHalfH,
-            )
-              ? fallbackLowY
-              : roofSoffitY
-            valleyOut.push([midCorner[0], valleyDipY, midCorner[2]])
-            valleyOut.push([endWingPt[0], valleyDipY, endWingPt[2]])
+            const dippedValley = dipValleySegments([midCorner, endWingPt])
+            for (let di = 1; di < dippedValley.length - 1; di++) {
+              valleyOut.push(dippedValley[di]!)
+            }
           }
           valleyOut.push(endWingPt)
         }
@@ -1749,7 +2749,9 @@ export function routeHvacDuctRun(params: {
         if (
           withinXzBounds(valleyStepped) &&
           pathClearOfRoof(valleyStepped, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
-          (!footprintContains || !pathCrossesOutdoorVoid(valleyStepped, footprintContains, 0.5))
+          pathClearOfCeilingJoists(valleyStepped, roofEnvelope, ductHalfV, ductHalfH) &&
+          (!footprintContains || !pathCrossesOutdoorVoid(valleyStepped, footprintContains, 0.5)) &&
+          (!enforceTrueAtticFloor || isConcealedOk(valleyStepped))
         ) {
           return valleyStepped
         }
@@ -1762,6 +2764,7 @@ export function routeHvacDuctRun(params: {
         if (
           withinXzBounds(atticLow) &&
           pathClearOfRoof(atticLow, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+          pathClearOfCeilingJoists(atticLow, roofEnvelope, ductHalfV, ductHalfH) &&
           (!footprintContains || !pathCrossesOutdoorVoid(atticLow, footprintContains, 0.5))
         ) {
           return atticLow
@@ -1808,7 +2811,11 @@ export function routeHvacDuctRun(params: {
     }
     out.push(to)
     const stepped = cleanPath(out)
-    if (pathClearOfRoof(stepped, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH)) {
+    if (
+      pathClearOfRoof(stepped, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+      pathClearOfCeilingJoists(stepped, roofEnvelope, ductHalfV, ductHalfH) &&
+      (!enforceTrueAtticFloor || isConcealedOk(stepped))
+    ) {
       return stepped
     }
     if (enforceTrueAtticFloor) {
@@ -1816,6 +2823,7 @@ export function routeHvacDuctRun(params: {
       if (
         withinXzBounds(atticStepped) &&
         pathClearOfRoof(atticStepped, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+        pathClearOfCeilingJoists(atticStepped, roofEnvelope, ductHalfV, ductHalfH) &&
         (!footprintContains || !pathCrossesOutdoorVoid(atticStepped, footprintContains, 0.5))
       ) {
         return atticStepped
@@ -1878,6 +2886,7 @@ export function routeHvacDuctRun(params: {
       if (
         withinXzBounds(hc) &&
         pathClearOfRoof(hc, roofEnvelope, ductHalfV, roofClearMarginM, ductHalfH) &&
+        pathClearOfCeilingJoists(hc, roofEnvelope, ductHalfV, ductHalfH) &&
         (!footprintContains || !pathCrossesOutdoorVoid(hc, footprintContains, 0.5))
       ) {
         return hc
@@ -1913,6 +2922,14 @@ export function routeHvacDuctRun(params: {
   const buildCand = (mode: 'x' | 'z' | 'diag' | 'ux' | 'uz', offsetM = 0, yOffset = 0): Vec3[] =>
     buildCandAtY(mode, offsetM, plenumY + yOffset)
 
+  const safeDoglegLateralY = (endY: number, cruiseY: number): number => {
+    if (!roofEnvelope?.joistPlanes || roofEnvelope.joistPlanes.length === 0) return endY
+    if (endY > belowJoistSoffitY + 0.005 && endY < atticJoistTopSafeY - 0.005) {
+      return cruiseY >= atticJoistTopSafeY - 0.01 ? atticJoistTopSafeY : belowJoistSoffitY
+    }
+    return endY
+  }
+
   const buildDogleg = (
     sx: number,
     sz: number,
@@ -1923,10 +2940,12 @@ export function routeHvacDuctRun(params: {
   ): Vec3[] => {
     const pts: Vec3[] = [from]
     if (Math.hypot(sx - from[0], sz - from[2]) > 0.02) {
+      const fLatY = safeDoglegLateralY(from[1], y)
+      if (Math.abs(fLatY - from[1]) > 0.01) pts.push([from[0], fLatY, from[2]])
       if (!allowDiagonalBranch && Math.abs(sx - from[0]) > 0.02 && Math.abs(sz - from[2]) > 0.02) {
-        pts.push([sx, from[1], from[2]])
+        pts.push([sx, fLatY, from[2]])
       }
-      pts.push([sx, from[1], sz])
+      pts.push([sx, fLatY, sz])
     }
     pts.push([sx, y, sz])
     if (mode === 'x') {
@@ -1936,10 +2955,12 @@ export function routeHvacDuctRun(params: {
     }
     pts.push([ex, y, ez])
     if (Math.hypot(ex - to[0], ez - to[2]) > 0.02) {
-      pts.push([ex, to[1], ez])
+      const tLatY = safeDoglegLateralY(to[1], y)
+      pts.push([ex, tLatY, ez])
       if (!allowDiagonalBranch && Math.abs(ex - to[0]) > 0.02 && Math.abs(ez - to[2]) > 0.02) {
-        pts.push([ex, to[1], to[2]])
+        pts.push([ex, tLatY, to[2]])
       }
+      if (Math.abs(tLatY - to[1]) > 0.01) pts.push([to[0], tLatY, to[2]])
     }
     pts.push(to)
     return stepUnderRoof(cleanPath(pts), y)
@@ -1957,12 +2978,19 @@ export function routeHvacDuctRun(params: {
   let bestPath = primary
   let bestClashes = checkClashes(primary)
   let bestRoofOk = isRoofOk(primary)
+  let bestJoistOk = isJoistOk(primary)
   let bestInBounds = withinXzBounds(primary)
   let bestFootprintOk = isFootprintOk(primary)
+  let bestConcealedOk = isConcealedOk(primary)
   let detoured = false
 
   const isDone = (): boolean =>
-    bestRoofOk && bestInBounds && bestFootprintOk && bestClashes.length <= irreducibleEndpointClashes
+    bestRoofOk &&
+    bestJoistOk &&
+    bestInBounds &&
+    bestFootprintOk &&
+    bestClashes.length <= irreducibleEndpointClashes &&
+    bestConcealedOk
 
   const tryCandidate = (cand: Vec3[]): boolean => {
     const candInBounds = withinXzBounds(cand)
@@ -1975,7 +3003,21 @@ export function routeHvacDuctRun(params: {
     if (bestFootprintOk && !candFootprintOk) return false
     const candRoofOk = isRoofOk(cand)
     if (bestFootprintOk === candFootprintOk && bestRoofOk && !candRoofOk) return false
+    const candJoistOk = isJoistOk(cand)
+    if (bestFootprintOk === candFootprintOk && candRoofOk === bestRoofOk && bestJoistOk && !candJoistOk) {
+      return false
+    }
     const c = checkClashes(cand)
+    if (
+      candInBounds === bestInBounds &&
+      candFootprintOk === bestFootprintOk &&
+      candRoofOk === bestRoofOk &&
+      candJoistOk === bestJoistOk &&
+      c.length > bestClashes.length
+    ) {
+      return false
+    }
+    const candConcealedOk = isConcealedOk(cand)
     const better =
       (!bestInBounds && candInBounds) ||
       (candInBounds === bestInBounds && !bestFootprintOk && candFootprintOk) ||
@@ -1983,13 +3025,28 @@ export function routeHvacDuctRun(params: {
       (candInBounds === bestInBounds &&
         candFootprintOk === bestFootprintOk &&
         candRoofOk === bestRoofOk &&
-        c.length < bestClashes.length)
+        !bestJoistOk &&
+        candJoistOk) ||
+      (candInBounds === bestInBounds &&
+        candFootprintOk === bestFootprintOk &&
+        candRoofOk === bestRoofOk &&
+        candJoistOk === bestJoistOk &&
+        c.length < bestClashes.length) ||
+      (candInBounds === bestInBounds &&
+        candFootprintOk === bestFootprintOk &&
+        candRoofOk === bestRoofOk &&
+        candJoistOk === bestJoistOk &&
+        c.length === bestClashes.length &&
+        !bestConcealedOk &&
+        candConcealedOk)
     if (better) {
       bestPath = cand
       bestClashes = c
       bestRoofOk = candRoofOk
+      bestJoistOk = candJoistOk
       bestInBounds = candInBounds
       bestFootprintOk = candFootprintOk
+      bestConcealedOk = candConcealedOk
       detoured = true
       if (isDone()) return true
     }
@@ -2003,9 +3060,9 @@ export function routeHvacDuctRun(params: {
       const baseY = clampY(plenumY)
       const spineYs = dedupYs([
         plenumY,
-        ...(hasPitchedRoof ? [roofSoffitY] : []),
         plenumY + 0.35,
-        plenumY - 0.18,
+        ...(enforceTrueAtticFloor ? [atticJoistTopSafeY] : hasPitchedRoof ? [roofSoffitY] : []),
+        ...(!enforceTrueAtticFloor ? [plenumY - 0.18] : []),
       ])
       const spineZs: number[] = []
       const spineXs: number[] = []
@@ -2099,14 +3156,34 @@ export function routeHvacDuctRun(params: {
       }
     }
 
-    // Lazy candidate thunks avoid eagerly building & roof-checking ~65 paths when an early candidate succeeds
-    const candidateBuilders: Array<() => Vec3[]> = isDone()
+    // Lazy candidate thunks: keep all above-joist attic hops & lateral detours FIRST when `enforceTrueAtticFloor`,
+    // deferring below-ceiling soffit drops (`roofSoffitY`, negative drops below `atticJoistTopSafeY`) until after
+    // obstacle-hugging attic bypasses, riser doglegs, and Layer 2 legal-cavity routing!
+    const atticLowDrop = enforceTrueAtticFloor && plenumY > atticJoistTopSafeY + 0.025
+      ? round2(atticJoistTopSafeY - plenumY)
+      : null
+    const highPlenumBuilders: Array<() => Vec3[]> = isDone()
       ? []
       : [
           () => buildCand('z', 0, 0),
           () => buildCand('x', 0, 0),
-          // 1. Upward elevation hops & ceiling-level horizontal orthogonal detours BEFORE ever dropping headroom
+          ...(atticLowDrop !== null
+            ? [
+                () => buildCand('x', 0, atticLowDrop),
+                () => buildCand('z', 0, atticLowDrop),
+                () => buildCand('ux', 0.65, atticLowDrop),
+                () => buildCand('ux', -0.65, atticLowDrop),
+                () => buildCand('uz', 0.65, atticLowDrop),
+                () => buildCand('uz', -0.65, atticLowDrop),
+                () => buildCand('ux', 1.2, atticLowDrop),
+                () => buildCand('ux', -1.2, atticLowDrop),
+                () => buildCand('uz', 1.2, atticLowDrop),
+                () => buildCand('uz', -1.2, atticLowDrop),
+              ]
+            : []),
           ...(allowDiagonalBranch ? [() => buildCand('diag', 0, 0.35)] : []),
+          () => buildCand('x', 0, 0.22),
+          () => buildCand('z', 0, 0.22),
           () => buildCand('x', 0, 0.35),
           () => buildCand('z', 0, 0.35),
           ...(allowDiagonalBranch ? [() => buildCand('diag', 0, 0.55)] : []),
@@ -2134,30 +3211,6 @@ export function routeHvacDuctRun(params: {
           () => buildCand('ux', -0.65, 0.35),
           () => buildCand('uz', 0.65, 0.35),
           () => buildCand('uz', -0.65, 0.35),
-          // 2. Downward headroom drops only if ceiling-level horizontal detours cannot clear
-          () => buildCand('x', 0, -0.18),
-          () => buildCand('z', 0, -0.18),
-          () => buildCand('x', 0, -0.32),
-          () => buildCand('z', 0, -0.32),
-          ...(hasPitchedRoof
-            ? [
-                ...(allowDiagonalBranch ? [() => buildCandAtY('diag', 0, roofSoffitY)] : []),
-                () => buildCandAtY('z', 0, roofSoffitY),
-                () => buildCandAtY('x', 0, roofSoffitY),
-                () => buildCandAtY('ux', 0.65, roofSoffitY),
-                () => buildCandAtY('ux', -0.65, roofSoffitY),
-                () => buildCandAtY('uz', 0.65, roofSoffitY),
-                () => buildCandAtY('uz', -0.65, roofSoffitY),
-                () => buildCandAtY('ux', 1.1, roofSoffitY),
-                () => buildCandAtY('ux', -1.1, roofSoffitY),
-                () => buildCandAtY('uz', 1.1, roofSoffitY),
-                () => buildCandAtY('uz', -1.1, roofSoffitY),
-                () => buildCandAtY('x', 0, roofSoffitY - 0.16),
-                () => buildCandAtY('z', 0, roofSoffitY - 0.16),
-                () => buildCandAtY('x', 0, roofSoffitY - 0.32),
-                () => buildCandAtY('z', 0, roofSoffitY - 0.32),
-              ]
-            : []),
           ...(allowDiagonalBranch
             ? [
                 () => buildCand('x', 0.65, 0),
@@ -2166,10 +3219,6 @@ export function routeHvacDuctRun(params: {
                 () => buildCand('z', -0.65, 0),
               ]
             : []),
-          () => buildCand('ux', 0.85, -0.25),
-          () => buildCand('ux', -0.85, -0.25),
-          () => buildCand('uz', 0.85, -0.25),
-          () => buildCand('uz', -0.85, -0.25),
           () => buildCand('ux', 1.6, 0.35),
           () => buildCand('ux', -1.6, 0.35),
           () => buildCand('uz', 1.6, 0.35),
@@ -2182,20 +3231,6 @@ export function routeHvacDuctRun(params: {
           () => buildCand('ux', -3.5, 0.55),
           () => buildCand('uz', 3.5, 0.55),
           () => buildCand('uz', -3.5, 0.55),
-          () => buildCand('ux', 2.2, -0.25),
-          () => buildCand('ux', -2.2, -0.25),
-          () => buildCand('uz', 2.2, -0.25),
-          () => buildCand('uz', -2.2, -0.25),
-          () => buildCand('x', 0, -0.44),
-          () => buildCand('z', 0, -0.44),
-          () => buildCand('ux', 1.2, -0.44),
-          () => buildCand('ux', -1.2, -0.44),
-          () => buildCand('uz', 1.2, -0.44),
-          () => buildCand('uz', -1.2, -0.44),
-          () => buildCand('ux', 2.2, -0.44),
-          () => buildCand('ux', -2.2, -0.44),
-          () => buildCand('uz', 2.2, -0.44),
-          () => buildCand('uz', -2.2, -0.44),
           ...(allowDiagonalBranch
             ? [
                 () => buildCand('diag', 0.85, 0),
@@ -2207,23 +3242,406 @@ export function routeHvacDuctRun(params: {
               ]
             : []),
         ]
-    for (const makeCand of candidateBuilders) {
+
+    const belowPlenumBuilders: Array<() => Vec3[]> = [
+      () => buildCand('x', 0, -0.18),
+      () => buildCand('z', 0, -0.18),
+      () => buildCand('x', 0, -0.32),
+      () => buildCand('z', 0, -0.32),
+      ...(hasPitchedRoof
+        ? [
+            ...(allowDiagonalBranch ? [() => buildCandAtY('diag', 0, roofSoffitY)] : []),
+            () => buildCandAtY('z', 0, roofSoffitY),
+            () => buildCandAtY('x', 0, roofSoffitY),
+            () => buildCandAtY('ux', 0.65, roofSoffitY),
+            () => buildCandAtY('ux', -0.65, roofSoffitY),
+            () => buildCandAtY('uz', 0.65, roofSoffitY),
+            () => buildCandAtY('uz', -0.65, roofSoffitY),
+            () => buildCandAtY('ux', 1.1, roofSoffitY),
+            () => buildCandAtY('ux', -1.1, roofSoffitY),
+            () => buildCandAtY('uz', 1.1, roofSoffitY),
+            () => buildCandAtY('uz', -1.1, roofSoffitY),
+            () => buildCandAtY('x', 0, roofSoffitY - 0.16),
+            () => buildCandAtY('z', 0, roofSoffitY - 0.16),
+            () => buildCandAtY('x', 0, roofSoffitY - 0.32),
+            () => buildCandAtY('z', 0, roofSoffitY - 0.32),
+          ]
+        : []),
+      () => buildCand('ux', 0.85, -0.25),
+      () => buildCand('ux', -0.85, -0.25),
+      () => buildCand('uz', 0.85, -0.25),
+      () => buildCand('uz', -0.85, -0.25),
+      () => buildCand('ux', 2.2, -0.25),
+      () => buildCand('ux', -2.2, -0.25),
+      () => buildCand('uz', 2.2, -0.25),
+      () => buildCand('uz', -2.2, -0.25),
+      () => buildCand('x', 0, -0.44),
+      () => buildCand('z', 0, -0.44),
+      () => buildCand('ux', 1.2, -0.44),
+      () => buildCand('ux', -1.2, -0.44),
+      () => buildCand('uz', 1.2, -0.44),
+      () => buildCand('uz', -1.2, -0.44),
+      () => buildCand('ux', 2.2, -0.44),
+      () => buildCand('ux', -2.2, -0.44),
+      () => buildCand('uz', 2.2, -0.44),
+      () => buildCand('uz', -2.2, -0.44),
+    ]
+
+    for (const makeCand of highPlenumBuilders) {
       if (tryCandidate(makeCand())) break
     }
+    if (!isDone() && !enforceTrueAtticFloor) {
+      for (const makeCand of belowPlenumBuilders) {
+        if (tryCandidate(makeCand())) break
+      }
+    }
 
-    // Obstacle-hugging plenum bypasses (clear exact AABB bounds of blocking headers, vents, or equipment)
+    // Obstacle-hugging plenum bypasses (clear exact AABB bounds of blocking headers, vents, vaults, or trunks)
     if (!isDone()) {
       const basePlenumY = Math.round(clampY(plenumY) * 10000) / 10000
-      const initialBlockers = bestClashes.slice(0, 6)
+      const rawAtticCheckY = enforceTrueAtticFloor ? Math.max(basePlenumY, atticJoistTopSafeY) : basePlenumY
+      const rawAtticBlockers = (): HvacObstacle[] => {
+        const rawA = cleanPath([
+          from,
+          [from[0], rawAtticCheckY, from[2]],
+          [to[0], rawAtticCheckY, from[2]],
+          [to[0], rawAtticCheckY, to[2]],
+          to,
+        ])
+        const rawB = cleanPath([
+          from,
+          [from[0], rawAtticCheckY, from[2]],
+          [from[0], rawAtticCheckY, to[2]],
+          [to[0], rawAtticCheckY, to[2]],
+          to,
+        ])
+        const merged: HvacObstacle[] = []
+        const seenIds = new Set<string>()
+        for (const o of [...checkClashes(primary), ...checkClashes(rawA), ...checkClashes(rawB)]) {
+          const k = o.nodeId ?? o.id
+          if (!seenIds.has(k)) {
+            seenIds.add(k)
+            merged.push(o)
+          }
+        }
+        return merged.slice(0, 6)
+      }
+      const initialBlockers = (() => {
+        const merged: HvacObstacle[] = []
+        const seenIds = new Set<string>()
+        for (const o of [...bestClashes, ...rawAtticBlockers()]) {
+          const k = o.nodeId ?? o.id
+          if (!seenIds.has(k)) {
+            seenIds.add(k)
+            merged.push(o)
+          }
+        }
+        return merged.slice(0, 6)
+      })()
+      const yAboveAll =
+        initialBlockers.length > 0
+          ? Math.max(plenumY, Math.max(...initialBlockers.map((o) => o.box.maxY)) + vClear)
+          : plenumY
+      // Multi-blocker envelope hop + 2-tier attic step (cruise at `yAboveAll` over high ridge trunks,
+      // then step down inside the attic to `atticJoistTopSafeY` before entering a lower cross-gable eave/louver)
+      if (initialBlockers.length > 0 && yAboveAll > basePlenumY + 0.02) {
+        const yTop = clampY(yAboveAll)
+        tryCandidate(stepUnderRoof(cleanPath([from, [from[0], yTop, from[2]], [to[0], yTop, from[2]], [to[0], yTop, to[2]], to]), yTop))
+        if (!isDone()) {
+          tryCandidate(stepUnderRoof(cleanPath([from, [from[0], yTop, from[2]], [from[0], yTop, to[2]], [to[0], yTop, to[2]], to]), yTop))
+        }
+        if (!isDone() && enforceTrueAtticFloor && yTop > atticJoistTopSafeY + 0.05) {
+          const yLow = atticJoistTopSafeY
+          const tInb = pullInboardAboveJoists([to[0], yTop, to[2]], yTop)
+          const fInb = pullInboardAboveJoists([from[0], yTop, from[2]], yTop)
+          const stepCands: Vec3[][] = [
+            cleanPath([
+              from,
+              [from[0], yTop, from[2]],
+              [from[0], yTop, to[2]],
+              [tInb.x, yTop, to[2]],
+              [tInb.x, yLow, to[2]],
+              [to[0], yLow, to[2]],
+              to,
+            ]),
+            cleanPath([
+              from,
+              [from[0], yTop, from[2]],
+              [to[0], yTop, from[2]],
+              [to[0], yTop, tInb.z],
+              [to[0], yLow, tInb.z],
+              [to[0], yLow, to[2]],
+              to,
+            ]),
+            ...(Math.abs(fInb.x - from[0]) > 0.02 && Math.abs(fInb.z - from[2]) < 0.02
+              ? [
+                  cleanPath([
+                    from,
+                    [from[0], yLow, from[2]],
+                    [fInb.x, yLow, from[2]],
+                    [fInb.x, yTop, from[2]],
+                    [fInb.x, yTop, to[2]],
+                    ...(Math.abs(tInb.z - to[2]) < 0.02
+                      ? [[tInb.x, yTop, to[2]], [tInb.x, yLow, to[2]], [to[0], yLow, to[2]]] as Vec3[]
+                      : [[to[0], yTop, to[2]]] as Vec3[]),
+                    to,
+                  ]),
+                ]
+              : []),
+            ...(Math.abs(fInb.z - from[2]) > 0.02 && Math.abs(fInb.x - from[0]) < 0.02
+              ? [
+                  cleanPath([
+                    from,
+                    [from[0], yLow, from[2]],
+                    [from[0], yLow, fInb.z],
+                    [from[0], yTop, fInb.z],
+                    [to[0], yTop, fInb.z],
+                    ...(Math.abs(tInb.x - to[0]) < 0.02
+                      ? [[to[0], yTop, tInb.z], [to[0], yLow, tInb.z], [to[0], yLow, to[2]]] as Vec3[]
+                      : [[to[0], yTop, to[2]]] as Vec3[]),
+                    to,
+                  ]),
+                ]
+              : []),
+            ...(roofEnvelope?.ridgeSpines?.xs ?? []).slice(0, 3).map((rx) =>
+              cleanPath([
+                from,
+                [from[0], yLow, from[2]],
+                [rx, yLow, from[2]],
+                [rx, yTop, from[2]],
+                [rx, yTop, to[2]],
+                [rx, yLow, to[2]],
+                [to[0], yLow, to[2]],
+                to,
+              ]),
+            ),
+            ...(roofEnvelope?.ridgeSpines?.zs ?? []).slice(0, 3).map((rz) =>
+              cleanPath([
+                from,
+                [from[0], yLow, from[2]],
+                [from[0], yLow, rz],
+                [from[0], yTop, rz],
+                [to[0], yTop, rz],
+                [to[0], yLow, rz],
+                [to[0], yLow, to[2]],
+                to,
+              ]),
+            ),
+          ]
+          const tryRoofSafeStep = (sc: Vec3[]): boolean =>
+            isRoofOk(sc) && isJoistOk(sc) ? tryCandidate(sc) : false
+          for (const sc of stepCands) {
+            if (tryRoofSafeStep(sc)) break
+          }
+          // 2-stage attic under-then-over ridge bridge: rise at `from` only to `yLow` (passing *underneath* an elevated
+          // ridge trunk), travel to a cross-gable ridge `rz` (or step laterally at `from[2]`), enter a clear shaft `bx`,
+          // rise only to `oHopY` (above the low trunk blocking `yLow`), cross along `rz`, and drop back to `yLow`/`to[1]`.
+          if (!isDone()) {
+            const lowBlockers = initialBlockers.filter((o) => o.box.minY <= yLow + vClear)
+            const hopTargets = (lowBlockers.length > 0 ? lowBlockers : initialBlockers).slice(0, 3)
+            const rzs = (roofEnvelope?.ridgeSpines?.zs ?? []).slice(0, 3)
+            for (const o of hopTargets) {
+              const oHopY = clampY(round2(Math.max(plenumY, o.box.maxY + vClear)))
+              const oShaftXs = [round2(o.box.minX - hClear), round2(o.box.maxX + hClear)]
+              for (const bx of oShaftXs) {
+                for (const rz of rzs) {
+                  // Travel to `rz` first at `yLow` underneath any elevated trunk over `from`, then rise at `(bx, rz)`!
+                  if (
+                    tryRoofSafeStep(
+                      cleanPath([
+                        from,
+                        [from[0], yLow, from[2]],
+                        [from[0], yLow, rz],
+                        [bx, yLow, rz],
+                        [bx, oHopY, rz],
+                        [to[0], oHopY, rz],
+                        [to[0], to[1] >= atticJoistTopSafeY - 0.02 ? to[1] : yLow, rz],
+                        [to[0], to[1] >= atticJoistTopSafeY - 0.02 ? to[1] : yLow, to[2]],
+                        to,
+                      ]),
+                    )
+                  ) {
+                    break
+                  }
+                  if (
+                    tryRoofSafeStep(
+                      cleanPath([
+                        from,
+                        [from[0], yLow, from[2]],
+                        [bx, yLow, from[2]],
+                        [bx, oHopY, from[2]],
+                        [bx, oHopY, rz],
+                        [tInb.x, oHopY, rz],
+                        [tInb.x, yLow, rz],
+                        [to[0], yLow, rz],
+                        [to[0], yLow, to[2]],
+                        to,
+                      ]),
+                    )
+                  ) {
+                    break
+                  }
+                }
+                if (isDone()) break
+                if (
+                  tryRoofSafeStep(
+                    cleanPath([
+                      from,
+                      [from[0], yLow, from[2]],
+                      [bx, yLow, from[2]],
+                      [bx, oHopY, from[2]],
+                      [bx, oHopY, to[2]],
+                      [tInb.x, oHopY, to[2]],
+                      [tInb.x, yLow, to[2]],
+                      [to[0], yLow, to[2]],
+                      to,
+                    ]),
+                  )
+                ) {
+                  break
+                }
+              }
+              if (isDone()) break
+            }
+          }
+        }
+      }
       for (const obs of initialBlockers) {
+        if (isDone()) break
         const yAbove = Math.max(plenumY, obs.box.maxY + vClear)
-        const yBelow = maxPlenumY !== undefined ? obs.box.minY - vClear : undefined
+        const rawBelow =
+          maxPlenumY !== undefined || enforceTrueAtticFloor ? obs.box.minY - vClear : undefined
+        const yBelow =
+          rawBelow !== undefined && (!enforceTrueAtticFloor || rawBelow >= atticJoistTopSafeY)
+            ? rawBelow
+            : undefined
+        // Local attic saddle-over-obstacle (`_∏_`), including shifted-corridor U-saddles (`±1.2m`, `±2.2m`)
+        // so branches inside a shallow sub-gable can step into an adjacent taller main gable to hop over a trunk.
+        if (enforceTrueAtticFloor) {
+          const lowSaddleY = Math.max(atticJoistTopSafeY, Math.min(basePlenumY, from[1] > roofSoffitY ? from[1] : basePlenumY))
+          const hopY = clampY(yAbove)
+          if (hopY > lowSaddleY + 0.03) {
+            const tryRoofSafeSaddle = (sc: Vec3[]): boolean =>
+              isRoofOk(sc) && isJoistOk(sc) ? tryCandidate(sc) : false
+            const sxLo = obs.box.minX - hClear
+            const sxHi = obs.box.maxX + hClear
+            const saddleShifts = [0, 1.2, -1.2, 2.2, -2.2]
+            if (from[0] > obs.box.minX && to[0] < obs.box.maxX && from[0] > to[0]) {
+              const dropToY = Math.min(to[1], belowJoistSoffitY)
+              for (const dz of saddleShifts) {
+                const cz = round2(from[2] + dz)
+                if (
+                  tryRoofSafeSaddle(
+                    cleanPath([
+                      from,
+                      [from[0], lowSaddleY, from[2]],
+                      [from[0], lowSaddleY, cz],
+                      [sxHi, lowSaddleY, cz],
+                      [sxHi, hopY, cz],
+                      [sxLo, hopY, cz],
+                      [sxLo, lowSaddleY, cz],
+                      [sxLo, lowSaddleY, to[2]],
+                      ...(to[0] >= sxLo - 0.01 && Math.abs(to[0] - sxLo) <= 0.27
+                        ? ([[sxLo, dropToY, to[2]], [to[0], dropToY, to[2]]] as Vec3[])
+                        : ([[to[0], lowSaddleY, to[2]]] as Vec3[])),
+                      to,
+                    ]),
+                  )
+                ) {
+                  break
+                }
+              }
+            } else if (from[0] < obs.box.maxX && to[0] > obs.box.minX && from[0] < to[0]) {
+              const dropToY = Math.min(to[1], belowJoistSoffitY)
+              for (const dz of saddleShifts) {
+                const cz = round2(from[2] + dz)
+                if (
+                  tryRoofSafeSaddle(
+                    cleanPath([
+                      from,
+                      [from[0], lowSaddleY, from[2]],
+                      [from[0], lowSaddleY, cz],
+                      [sxLo, lowSaddleY, cz],
+                      [sxLo, hopY, cz],
+                      [sxHi, hopY, cz],
+                      [sxHi, lowSaddleY, cz],
+                      [sxHi, lowSaddleY, to[2]],
+                      ...(to[0] <= sxHi + 0.01 && Math.abs(to[0] - sxHi) <= 0.27
+                        ? ([[sxHi, dropToY, to[2]], [to[0], dropToY, to[2]]] as Vec3[])
+                        : ([[to[0], lowSaddleY, to[2]]] as Vec3[])),
+                      to,
+                    ]),
+                  )
+                ) {
+                  break
+                }
+              }
+            }
+            const szLo = obs.box.minZ - hClear
+            const szHi = obs.box.maxZ + hClear
+            if (!isDone() && from[2] > obs.box.minZ && to[2] < obs.box.maxZ && from[2] > to[2]) {
+              const dropToY = Math.min(to[1], belowJoistSoffitY)
+              for (const dx of saddleShifts) {
+                const cx = round2(from[0] + dx)
+                if (
+                  tryRoofSafeSaddle(
+                    cleanPath([
+                      from,
+                      [from[0], lowSaddleY, from[2]],
+                      [cx, lowSaddleY, from[2]],
+                      [cx, lowSaddleY, szHi],
+                      [cx, hopY, szHi],
+                      [cx, hopY, szLo],
+                      [cx, lowSaddleY, szLo],
+                      [to[0], lowSaddleY, szLo],
+                      ...(to[2] >= szLo - 0.01 && Math.abs(to[2] - szLo) <= 0.27
+                        ? ([[to[0], dropToY, szLo], [to[0], dropToY, to[2]]] as Vec3[])
+                        : ([[to[0], lowSaddleY, to[2]]] as Vec3[])),
+                      to,
+                    ]),
+                  )
+                ) {
+                  break
+                }
+              }
+            } else if (!isDone() && from[2] < obs.box.maxZ && to[2] > obs.box.minZ && from[2] < to[2]) {
+              const dropToY = Math.min(to[1], belowJoistSoffitY)
+              for (const dx of saddleShifts) {
+                const cx = round2(from[0] + dx)
+                if (
+                  tryRoofSafeSaddle(
+                    cleanPath([
+                      from,
+                      [from[0], lowSaddleY, from[2]],
+                      [cx, lowSaddleY, from[2]],
+                      [cx, lowSaddleY, szLo],
+                      [cx, hopY, szLo],
+                      [cx, hopY, szHi],
+                      [cx, lowSaddleY, szHi],
+                      [to[0], lowSaddleY, szHi],
+                      ...(to[2] <= szHi + 0.01 && Math.abs(to[2] - szHi) <= 0.27
+                        ? ([[to[0], dropToY, szHi], [to[0], dropToY, to[2]]] as Vec3[])
+                        : ([[to[0], lowSaddleY, to[2]]] as Vec3[])),
+                      to,
+                    ]),
+                  )
+                ) {
+                  break
+                }
+              }
+            }
+            if (isDone()) break
+          }
+        }
         const yVals = dedupYs([
+          ...(enforceTrueAtticFloor && atticJoistTopSafeY < plenumY ? [atticJoistTopSafeY] : []),
           plenumY,
           yAbove,
-          ...(yBelow !== undefined ? [yBelow] : []),
-          ...(hasPitchedRoof ? [roofSoffitY, roofSoffitY - 0.28] : []),
+          yAboveAll,
+          plenumY + 0.35,
           plenumY + 0.55,
+          ...(yBelow !== undefined ? [yBelow] : []),
+          ...(!enforceTrueAtticFloor && hasPitchedRoof ? [roofSoffitY, roofSoffitY - 0.28] : []),
         ])
         const bypassXs = [obs.box.minX - hClear, obs.box.maxX + hClear]
         const bypassZs = [obs.box.minZ - hClear, obs.box.maxZ + hClear]
@@ -2277,9 +3695,16 @@ export function routeHvacDuctRun(params: {
       }
     }
 
+    const hasHardDefect = (): boolean =>
+      !bestRoofOk ||
+      !bestJoistOk ||
+      !bestInBounds ||
+      !bestFootprintOk ||
+      bestClashes.length > irreducibleEndpointClashes
+
     // Start/End vertical riser dogleg bypasses: step laterally at takeoff/landing elevation
     // before rising or dropping vertically to dodge overhead door headers, DWV vents, or adjacent water heaters.
-    if (!isDone()) {
+    if (!skipLayer2Cavity && hasHardDefect()) {
       const riserOffsets: ReadonlyArray<readonly [number, number]> = [
         [0.55, 0],
         [-0.55, 0],
@@ -2304,7 +3729,19 @@ export function routeHvacDuctRun(params: {
         (maxPlenumY !== undefined && maxPlenumY < 0)
       const allowStartDogleg = !(isSubFloorPlenum && from[1] + ductHalfV > 0)
       const allowEndDogleg = !(isSubFloorPlenum && to[1] + ductHalfV > 0)
-      const riserYs = dedupYs([plenumY, plenumY + 0.45, plenumY + 0.85, ...(hasPitchedRoof ? [roofSoffitY] : [])])
+      const maxDoglegAtticY =
+        hasPitchedRoof && roofEnvelope
+          ? roofEnvelope.ridgeY - ductHalfV - 0.14
+          : Number.POSITIVE_INFINITY
+      const riserYs = dedupYs(
+        [
+          ...(enforceTrueAtticFloor && atticJoistTopSafeY < plenumY ? [atticJoistTopSafeY] : []),
+          plenumY,
+          plenumY + 0.45,
+          plenumY + 0.85,
+          ...(!enforceTrueAtticFloor && hasPitchedRoof ? [roofSoffitY] : []),
+        ].filter((ry) => ry <= maxDoglegAtticY),
+      )
       const beforeDoglegClashes = bestClashes.length
       const beforeDoglegRoofOk = bestRoofOk
       // 1. Offset start riser (never emit horizontal above-slab segments for crawlspace/basement plenums)
@@ -2355,9 +3792,266 @@ export function routeHvacDuctRun(params: {
       }
     }
 
+    // Fast wall-hugging takeoff/landing dogleg when an attic riser sits directly underneath an overhead trunk:
+    // pre-filters the short below-ceiling wall-chase step (`isConcealedOk`) and vertical riser (`0` clashes)
+    // in microseconds before invoking `buildDogleg`.
+    if (!skipLayer2Cavity && !isDone() && enforceTrueAtticFloor && (!bestConcealedOk || hasHardDefect())) {
+      const wallChaseOffsets: ReadonlyArray<readonly [number, number]> = [
+        [0.24, 0],
+        [-0.24, 0],
+        [0, 0.24],
+        [0, -0.24],
+        [0.55, 0],
+        [-0.55, 0],
+        [0, 0.55],
+        [0, -0.55],
+        [0.9, 0],
+        [-0.9, 0],
+        [0, 0.9],
+        [0, -0.9],
+      ]
+      const chaseCruiseYs = dedupYs([
+        ...(atticJoistTopSafeY < plenumY ? [atticJoistTopSafeY] : []),
+        plenumY,
+      ])
+      const maxAtticObsY = (roofEnvelope?.ridgeY ?? plenumY + 1.5) - ductHalfV * 2 - 0.12
+      const minAtticObsY = (roofEnvelope?.wallH ?? 2.4) - 0.05
+      const chaseBlockers = localObstacles.filter(
+        (o) => o.box.minY >= minAtticObsY && o.box.maxY >= atticJoistTopSafeY - 0.08 && o.box.maxY <= maxAtticObsY,
+      )
+      const chaseYTop =
+        chaseBlockers.length > 0
+          ? clampY(Math.max(plenumY, Math.max(...chaseBlockers.map((o) => o.box.maxY)) + vClear))
+          : clampY(plenumY)
+      const minChaseX = chaseBlockers.length > 0 ? Math.min(...chaseBlockers.map((o) => o.box.minX)) : 0
+      const maxChaseX = chaseBlockers.length > 0 ? Math.max(...chaseBlockers.map((o) => o.box.maxX)) : 0
+      const chaseShaftXs =
+        chaseBlockers.length > 0
+          ? Array.from(
+              new Set([
+                round2(minChaseX - hClear),
+                round2(maxChaseX + hClear),
+                ...chaseBlockers.slice(0, 2).flatMap((o) => [round2(o.box.minX - hClear), round2(o.box.maxX + hClear)]),
+              ]),
+            ).slice(0, 4)
+          : []
+      const chaseRzs = (roofEnvelope?.ridgeSpines?.zs ?? []).slice(0, 3)
+      const tryRoofSafeChase = (cand: Vec3[]): boolean =>
+        isRoofOk(cand) && isJoistOk(cand) ? tryCandidate(cand) : false
+      const latStartY = Math.min(from[1], roofSoffitY)
+      const chaseCandidates: Array<{ chaseSeg: Vec3[]; sx: number; sz: number }> = []
+      for (const [dx, dz] of wallChaseOffsets) {
+        const sx = round2(from[0] + dx)
+        const sz = round2(from[2] + dz)
+        chaseCandidates.push({
+          chaseSeg: [from, [from[0], latStartY, from[2]], [sx, latStartY, sz]],
+          sx,
+          sz,
+        })
+      }
+      // Wall-backed appliance L-chase (e.g. 30" range hood collar `0.35..0.52m` off a wall directly beneath an attic AHU):
+      // step `<= 0.27m` perpendicular to `<= 0.21m` off the backing wall, then slide along the wall past overhead equipment
+      // before rising vertically into the open attic (`pathClearOfOpenRoomHang` = 100% concealed!).
+      if (levelWalls && levelWalls.length > 0 && from[1] <= roofSoffitY - 0.15) {
+        let nearWall: CanonicalWall | null = null
+        let nearDist = 0.54
+        let nearProjT = 0
+        let nearWLen = 0
+        for (const w of levelWalls) {
+          const wdx = w.end[0] - w.start[0]
+          const wdz = w.end[1] - w.start[1]
+          const wLen = Math.hypot(wdx, wdz)
+          if (wLen < 0.8) continue
+          const t = Math.max(0, Math.min(wLen, ((from[0] - w.start[0]) * wdx + (from[2] - w.start[1]) * wdz) / wLen))
+          const px = w.start[0] + (wdx / wLen) * t
+          const pz = w.start[1] + (wdz / wLen) * t
+          const d = Math.hypot(from[0] - px, from[2] - pz)
+          if (d < nearDist && d > 0.04) {
+            nearDist = d
+            nearWall = w
+            nearProjT = t
+            nearWLen = wLen
+          }
+        }
+        if (nearWall && nearWLen >= 0.8) {
+          const wTx = (nearWall.end[0] - nearWall.start[0]) / nearWLen
+          const wTz = (nearWall.end[1] - nearWall.start[1]) / nearWLen
+          const projX = nearWall.start[0] + wTx * nearProjT
+          const projZ = nearWall.start[1] + wTz * nearProjT
+          const nx = (from[0] - projX) / nearDist
+          const nz = (from[2] - projZ) / nearDist
+          const stepIn = Math.min(0.27, Math.max(0, nearDist - 0.19))
+          const wx = round2(from[0] - nx * stepIn)
+          const wz = round2(from[2] - nz * stepIn)
+          if (Math.hypot(wx - projX, wz - projZ) <= 0.235) {
+            for (const sAlong of [1.15, -1.15, 1.95, -1.95, 2.75, -2.75]) {
+              const t2 = nearProjT + sAlong
+              if (t2 < 0.15 || t2 > nearWLen - 0.15) continue
+              const sx = round2(wx + wTx * sAlong)
+              const sz = round2(wz + wTz * sAlong)
+              chaseCandidates.push({
+                chaseSeg: cleanPath([
+                  from,
+                  [from[0], latStartY, from[2]],
+                  [wx, latStartY, wz],
+                  [sx, latStartY, sz],
+                ]),
+                sx,
+                sz,
+              })
+            }
+          }
+        }
+      }
+      for (const { chaseSeg, sx, sz } of chaseCandidates) {
+        if (
+          !withinXzBounds(chaseSeg) ||
+          (footprintContains && pathCrossesOutdoorVoid(chaseSeg, footprintContains, 0.5)) ||
+          !isConcealedOk(chaseSeg)
+        ) {
+          continue
+        }
+        for (const cy of chaseCruiseYs) {
+          if (checkClashes([...chaseSeg, [sx, cy, sz]]).length > irreducibleEndpointClashes) continue
+          // Direct above-joist L-paths & cross-gable ridge bridges starting at `(sx, cy, sz)` (avoiding `stepUnderRoof`
+          // snapping back to `from[0], from[2]` underneath the blocking overhead trunk!)
+          if (tryRoofSafeChase(cleanPath([...chaseSeg, [sx, cy, sz], [to[0], cy, sz], [to[0], cy, to[2]], to]))) break
+          if (tryRoofSafeChase(cleanPath([...chaseSeg, [sx, cy, sz], [sx, cy, to[2]], [to[0], cy, to[2]], to]))) break
+          const endAtticY =
+            to[1] >= atticJoistTopSafeY - 0.02 ? Math.min(cy, to[1]) : atticJoistTopSafeY
+          for (const rz of chaseRzs) {
+            if (
+              tryRoofSafeChase(
+                cleanPath([
+                  ...chaseSeg,
+                  [sx, cy, sz],
+                  [sx, cy, rz],
+                  [to[0], cy, rz],
+                  [to[0], endAtticY, rz],
+                  [to[0], endAtticY, to[2]],
+                  to,
+                ]),
+              )
+            ) {
+              break
+            }
+          }
+          if (isDone()) break
+          for (const rx of (roofEnvelope?.ridgeSpines?.xs ?? []).slice(0, 3)) {
+            if (
+              tryRoofSafeChase(
+                cleanPath([
+                  ...chaseSeg,
+                  [sx, cy, sz],
+                  [rx, cy, sz],
+                  [rx, cy, to[2]],
+                  [rx, endAtticY, to[2]],
+                  [to[0], endAtticY, to[2]],
+                  to,
+                ]),
+              )
+            ) {
+              break
+            }
+          }
+          if (isDone()) break
+          // 2-stage under-then-over attic shaft hop from `(sx, cy, sz)` when rising only to `cy = atticJoistTopSafeY`
+          // passes *underneath* an elevated ridge trunk (`chaseYTop > cy + 0.05`)
+          if (chaseYTop > cy + 0.05) {
+            const bxLoAll = round2(minChaseX - hClear)
+            const bxHiAll = round2(maxChaseX + hClear)
+            for (const [b1, b2] of [
+              [bxLoAll, bxHiAll],
+              [bxHiAll, bxLoAll],
+            ] as const) {
+              if (
+                tryRoofSafeChase(
+                  cleanPath([
+                    ...chaseSeg,
+                    [sx, cy, sz],
+                    [sx, cy, to[2]],
+                    [b1, cy, to[2]],
+                    [b1, chaseYTop, to[2]],
+                    [b2, chaseYTop, to[2]],
+                    [b2, cy, to[2]],
+                    [to[0], cy, to[2]],
+                    to,
+                  ]),
+                )
+              ) {
+                break
+              }
+            }
+            if (isDone()) break
+            for (const bx of chaseShaftXs) {
+              const endInbDirect = pullInboardAboveJoists([to[0], chaseYTop, to[2]], chaseYTop)
+              if (
+                tryRoofSafeChase(
+                  cleanPath([
+                    ...chaseSeg,
+                    [sx, cy, sz],
+                    [bx, cy, sz],
+                    [bx, chaseYTop, sz],
+                    [bx, chaseYTop, to[2]],
+                    [endInbDirect.x, chaseYTop, to[2]],
+                    [endInbDirect.x, cy, to[2]],
+                    [to[0], cy, to[2]],
+                    to,
+                  ]),
+                )
+              ) {
+                break
+              }
+              if (
+                tryRoofSafeChase(
+                  cleanPath([
+                    ...chaseSeg,
+                    [sx, cy, sz],
+                    [bx, cy, sz],
+                    [bx, chaseYTop, sz],
+                    [bx, chaseYTop, to[2]],
+                    [to[0], chaseYTop, to[2]],
+                    to,
+                  ]),
+                )
+              ) {
+                break
+              }
+              for (const rz of chaseRzs) {
+                const endInb = pullInboardAboveJoists([to[0], chaseYTop, rz], chaseYTop)
+                if (
+                  tryRoofSafeChase(
+                    cleanPath([
+                      ...chaseSeg,
+                      [sx, cy, sz],
+                      [bx, cy, sz],
+                      [bx, chaseYTop, sz],
+                      [bx, chaseYTop, rz],
+                      [endInb.x, chaseYTop, rz],
+                      [endInb.x, cy, rz],
+                      [to[0], cy, rz],
+                      [to[0], cy, to[2]],
+                      to,
+                    ]),
+                  )
+                ) {
+                  break
+                }
+              }
+              if (isDone()) break
+            }
+          }
+          if (isDone()) break
+          if (tryRoofSafeChase(buildDogleg(sx, sz, to[0], to[2], cy, 'x'))) break
+          if (tryRoofSafeChase(buildDogleg(sx, sz, to[0], to[2], cy, 'z'))) break
+        }
+        if (isDone()) break
+      }
+    }
+
     // Layer 2 Legal-Space-First Cavity Rescue: invoked when structured high-plenum sweeps still have
-    // structural, plumbing, courtyard, or roof clashes (`INV-MEP-06`, `INV-MEP-07`).
-    if (!isDone() && cavityContext) {
+    // structural, plumbing, courtyard, or roof defects (`INV-MEP-06`, `INV-MEP-07`).
+    if (!skipLayer2Cavity && hasHardDefect() && cavityContext) {
       const lvlH = cavityContext.anatomy.getLevelHeightM(cavityContext.levelId)
       const effPlenumLoc: 'attic' | 'conditioned-soffit' | 'crawlspace' | 'basement' =
         plenumLocation === 'crawlspace' || plenumLocation === 'basement'
@@ -2375,52 +4069,137 @@ export function routeHvacDuctRun(params: {
             ? Math.max(0.08, Math.ceil((lvlH - maxPlenumY) * 1000) / 1000)
             : undefined
       const atticElevationM =
-        effPlenumLoc === 'attic' && targetCavityY > lvlH + 0.05 ? targetCavityY : undefined
+        effPlenumLoc === 'attic' && targetCavityY > lvlH + 0.05
+          ? Math.max(targetCavityY, enforceTrueAtticFloor ? atticJoistTopSafeY : targetCavityY)
+          : undefined
 
-      const cavityRes = routeHvacViaLegalCavity({
-        cavityContext,
-        from,
-        to,
-        mode: 'orthogonal',
-        ductHalfSpanM,
-        clearanceM: 0.02,
-        plenumLocation: effPlenumLoc,
-        atticElevationM,
-        flatSoffitMarginM,
-        roofClearanceM: roofClearMarginM,
-        reserveOnCommit: false,
-        extraObstacles: obstacles,
-      })
-
-      if (cavityRes.path.length >= 2) {
-        const withinMaxY = (pts: ReadonlyArray<Vec3>): boolean =>
-          maxPlenumY === undefined ||
-          pts.every((p, idx) => idx === 0 || idx === pts.length - 1 || p[1] <= maxPlenumY + 1e-4)
-
-        const rawCavity = cleanPath([...cavityRes.path])
-        if (withinMaxY(rawCavity)) {
-          tryCandidate(rawCavity)
-        }
-        if (!isDone() && hasPitchedRoof) {
-          const stepped = stepUnderRoof(rawCavity, clampY(plenumY))
-          if (withinMaxY(stepped)) tryCandidate(stepped)
-        }
-        if (!isDone() && (xzBounds || maxPlenumY !== undefined)) {
-          const clamped = cleanPath(
-            rawCavity.map((p, idx) => {
-              if (idx === 0 || idx === rawCavity.length - 1) return p
-              const cx = xzBounds ? Math.max(xzBounds.minX, Math.min(xzBounds.maxX, p[0])) : p[0]
-              const cy = maxPlenumY !== undefined ? Math.min(maxPlenumY, p[1]) : p[1]
-              const cz = xzBounds ? Math.max(xzBounds.minZ, Math.min(xzBounds.maxZ, p[2])) : p[2]
-              return [cx, cy, cz] as Vec3
-            }),
+      const liftBelowCeilingLegsToAttic = (pts: ReadonlyArray<Vec3>): Vec3[] => {
+        if (!enforceTrueAtticFloor || pts.length < 2) return [...pts]
+        const out: Vec3[] = []
+        const safeYAt = (px: number, pz: number, refY: number): number => {
+          const lo = Math.max(atticJoistTopSafeY, localSafeAboveJoistsY(px, pz))
+          const hi = Math.min(
+            maxPlenumY ?? Number.POSITIVE_INFINITY,
+            rafterAt(px, pz) - ductHalfV - rafterDirectClearM,
           )
-          tryCandidate(clamped)
+          if (hi < lo) return Math.min(lo, maxPlenumY ?? lo)
+          return round2(Math.max(lo, Math.min(hi, refY)))
+        }
+        const pushOrtho = (nx: number, ny: number, nz: number) => {
+          const prev = out[out.length - 1]!
+          const movedXZ = Math.abs(nx - prev[0]) > 1e-4 || Math.abs(nz - prev[2]) > 1e-4
+          if (movedXZ && Math.abs(nx - prev[0]) > 1e-4 && Math.abs(nz - prev[2]) > 1e-4) {
+            out.push([nx, prev[1], prev[2]])
+          }
+          const mid = out[out.length - 1]!
+          const midMovedXZ = Math.abs(nx - mid[0]) > 1e-4 || Math.abs(nz - mid[2]) > 1e-4
+          if (midMovedXZ && Math.abs(ny - mid[1]) > 1e-4) {
+            if (rafterAt(mid[0], mid[2]) >= rafterAt(nx, nz)) {
+              out.push([mid[0], ny, mid[2]])
+            } else {
+              out.push([nx, mid[1], nz])
+            }
+          }
+          out.push([nx, ny, nz])
+        }
+        const f = pts[0]!
+        out.push(f)
+        let curAtticY = safeYAt(f[0], f[2], Math.max(clampY(plenumY), f[1]))
+        if (f[1] < atticJoistTopSafeY - 1e-3) {
+          out.push([f[0], curAtticY, f[2]])
+        }
+        for (let idx = 1; idx < pts.length - 1; idx++) {
+          const p = pts[idx]!
+          const targetY =
+            p[1] >= atticJoistTopSafeY - 1e-3
+              ? safeYAt(p[0], p[2], p[1])
+              : safeYAt(p[0], p[2], curAtticY)
+          curAtticY = targetY
+          pushOrtho(p[0], targetY, p[2])
+        }
+        const t = pts[pts.length - 1]!
+        if (t[1] < atticJoistTopSafeY - 1e-3) {
+          const endAtticY = safeYAt(t[0], t[2], curAtticY)
+          pushOrtho(t[0], endAtticY, t[2])
+          out.push(t)
+        } else {
+          pushOrtho(t[0], t[1], t[2])
+        }
+        return cleanPath(out)
+      }
+
+      const l2BandPasses: ReadonlyArray<readonly CavityBand[] | undefined> =
+        effPlenumLoc === 'attic' && enforceTrueAtticFloor
+          ? [['attic'], undefined]
+          : [undefined]
+
+      for (const bandOverride of l2BandPasses) {
+        if (!hasHardDefect() && bestConcealedOk) break
+        const cavityRes = routeHvacViaLegalCavity({
+          cavityContext,
+          from,
+          to,
+          mode: 'orthogonal',
+          ductHalfSpanM,
+          clearanceM: 0.02,
+          plenumLocation: effPlenumLoc,
+          ...(bandOverride ? { allowedBands: bandOverride } : {}),
+          atticElevationM,
+          flatSoffitMarginM,
+          roofClearanceM: roofClearMarginM,
+          preferWallFollowing: enforceTrueAtticFloor || !bestConcealedOk,
+          reserveOnCommit: false,
+          extraObstacles: obstacles,
+        })
+
+        if (cavityRes.path.length >= 2) {
+          const withinMaxY = (pts: ReadonlyArray<Vec3>): boolean =>
+            maxPlenumY === undefined ||
+            pts.every((p, idx) => idx === 0 || idx === pts.length - 1 || p[1] <= maxPlenumY + 1e-4)
+
+          const rawCavity = cleanPath([...cavityRes.path])
+          if (enforceTrueAtticFloor && !isConcealedOk(rawCavity)) {
+            const lifted = liftBelowCeilingLegsToAttic(rawCavity)
+            if (withinMaxY(lifted)) {
+              tryCandidate(lifted)
+            }
+            if (!isDone() && hasPitchedRoof) {
+              const steppedLifted = stepUnderRoof(lifted, clampY(plenumY))
+              if (withinMaxY(steppedLifted)) tryCandidate(steppedLifted)
+            }
+          }
+          if (withinMaxY(rawCavity)) {
+            tryCandidate(rawCavity)
+          }
           if (!isDone() && hasPitchedRoof) {
-            const steppedClamped = stepUnderRoof(clamped, clampY(plenumY))
-            if (withinMaxY(steppedClamped)) tryCandidate(steppedClamped)
+            const stepped = stepUnderRoof(rawCavity, clampY(plenumY))
+            if (withinMaxY(stepped)) tryCandidate(stepped)
+          }
+          if (!isDone() && (xzBounds || maxPlenumY !== undefined)) {
+            const clamped = cleanPath(
+              rawCavity.map((p, idx) => {
+                if (idx === 0 || idx === rawCavity.length - 1) return p
+                const cx = xzBounds ? Math.max(xzBounds.minX, Math.min(xzBounds.maxX, p[0])) : p[0]
+                const cy = maxPlenumY !== undefined ? Math.min(maxPlenumY, p[1]) : p[1]
+                const cz = xzBounds ? Math.max(xzBounds.minZ, Math.min(xzBounds.maxZ, p[2])) : p[2]
+                return [cx, cy, cz] as Vec3
+              }),
+            )
+            tryCandidate(clamped)
+            if (!isDone() && hasPitchedRoof) {
+              const steppedClamped = stepUnderRoof(clamped, clampY(plenumY))
+              if (withinMaxY(steppedClamped)) tryCandidate(steppedClamped)
+            }
           }
         }
+      }
+    }
+
+    // Last-resort below-ceiling soffit fallback for `enforceTrueAtticFloor` ONLY if every above-joist
+    // attic path and Layer 2 cavity still had clashes (and `tryCandidate` still prefers wall-hugging soffits).
+    if (!isDone() && enforceTrueAtticFloor && bestClashes.length > irreducibleEndpointClashes) {
+      for (const makeCand of belowPlenumBuilders) {
+        if (tryCandidate(makeCand())) break
       }
     }
   }
@@ -2587,7 +4366,23 @@ export function routeCondensateDrain(params: {
   }
 
   const isRoofOk = (cand: ReadonlyArray<Vec3>): boolean =>
-    !roofEnvelope?.hasRoofAbove ? true : pathClearOfRoof(cand, roofEnvelope, 0.015, 0.06)
+    !roofEnvelope?.hasRoofAbove ? true : pathClearOfRoof(cand, roofEnvelope, 0.02, 0.06, 0.02)
+
+  const isJoistOk = (cand: ReadonlyArray<Vec3>): boolean =>
+    pathClearOfCeilingJoists(cand, roofEnvelope, 0.02, 0.02)
+
+  const condWalls: ReadonlyArray<CanonicalWall> | undefined = cavityContext
+    ? cavityContext.anatomy.getWalls(cavityContext.levelId)
+    : undefined
+  const condCeilH = roofEnvelope
+    ? roofEnvelope.wallH
+    : cavityContext
+      ? cavityContext.anatomy.getLevelHeightM(cavityContext.levelId)
+      : 0
+  const isConcealedOk = (cand: ReadonlyArray<Vec3>): boolean =>
+    !condWalls || condWalls.length === 0 || condCeilH <= 1.8
+      ? true
+      : pathClearOfOpenRoomHang(cand, condWalls, condCeilH, { footprintContains })
 
   const buildSlopedWithProfile = (
     waypoints: ReadonlyArray<readonly [number, number]>,
@@ -2637,61 +4432,48 @@ export function routeCondensateDrain(params: {
   let best = primary
   let clashes = checkClashes(primary)
   let bestRoofOk = isRoofOk(primary)
+  let bestJoistOk = isJoistOk(primary)
   let bestInBounds = withinXzBounds(primary)
   let bestFootprintOk = isFootprintOk(primary)
+  let bestConcealedOk = isConcealedOk(primary)
   let detoured = false
 
   const isDone = (): boolean =>
-    bestRoofOk && bestInBounds && bestFootprintOk && clashes.length <= irreducibleEndpointClashes
+    bestRoofOk &&
+    bestJoistOk &&
+    bestInBounds &&
+    bestFootprintOk &&
+    clashes.length <= irreducibleEndpointClashes &&
+    bestConcealedOk
 
-  if (!isDone()) {
-    // Layer 2 gravity-slope legal-cavity candidate (`mode: 'gravity-slope'`, IMC 307.2.1)
-    if (cavityContext) {
-      const cavityCond = routeHvacViaLegalCavity({
-        cavityContext,
-        from,
-        to,
-        mode: 'gravity-slope',
-        ductHalfSpanM: 0.02,
-        clearanceM: 0.02,
-        minSlopeInPerFt: slopeInPerFt,
-        roofClearanceM: 0.06,
-        reserveOnCommit: false,
-        extraObstacles: obstacles,
-      })
-      if (cavityCond.path.length >= 2) {
-        const cand = cleanPath([...cavityCond.path])
-        const candInBounds = withinXzBounds(cand)
-        if (!xzBounds || candInBounds) {
-          const candFootprintOk = isFootprintOk(cand)
-          const candRoofOk = isRoofOk(cand)
-          const c = checkClashes(cand)
-          const better =
-            (!bestInBounds && candInBounds) ||
-            (candInBounds === bestInBounds && !bestFootprintOk && candFootprintOk) ||
-            (candInBounds === bestInBounds && candFootprintOk === bestFootprintOk && !bestRoofOk && candRoofOk) ||
-            (candInBounds === bestInBounds &&
-              candFootprintOk === bestFootprintOk &&
-              candRoofOk === bestRoofOk &&
-              c.length < clashes.length)
-          if (better) {
-            const slopeCheck = measureCondensateSlope(cand)
-            if (
-              !slopeCheck.hasUphillSegment &&
-              (slopeCheck.horizontalDistFt < 1.0 || slopeCheck.overallSlopeInPerFt >= minPlacementSlope)
-            ) {
-              best = cand
-              clashes = c
-              bestRoofOk = candRoofOk
-              bestInBounds = candInBounds
-              bestFootprintOk = candFootprintOk
-              detoured = true
-            }
-          }
-        }
-      }
-    }
-  }
+  const isBetterCond = (
+    candInBounds: boolean,
+    candFootprintOk: boolean,
+    candRoofOk: boolean,
+    candJoistOk: boolean,
+    cLen: number,
+    candConcealedOk: boolean,
+  ): boolean =>
+    (!bestInBounds && candInBounds) ||
+    (candInBounds === bestInBounds && !bestFootprintOk && candFootprintOk) ||
+    (candInBounds === bestInBounds && candFootprintOk === bestFootprintOk && !bestRoofOk && candRoofOk) ||
+    (candInBounds === bestInBounds &&
+      candFootprintOk === bestFootprintOk &&
+      candRoofOk === bestRoofOk &&
+      !bestJoistOk &&
+      candJoistOk) ||
+    (candInBounds === bestInBounds &&
+      candFootprintOk === bestFootprintOk &&
+      candRoofOk === bestRoofOk &&
+      candJoistOk === bestJoistOk &&
+      cLen < clashes.length) ||
+    (candInBounds === bestInBounds &&
+      candFootprintOk === bestFootprintOk &&
+      candRoofOk === bestRoofOk &&
+      candJoistOk === bestJoistOk &&
+      cLen === clashes.length &&
+      !bestConcealedOk &&
+      candConcealedOk)
 
   if (!isDone()) {
     const waypointSets: Array<ReadonlyArray<readonly [number, number]>> = [
@@ -2715,6 +4497,31 @@ export function routeCondensateDrain(params: {
         [from[0] + d, to[2]],
         [to[0], to[2]],
       ])
+    }
+    // Wall-following lateral bypasses so floor/soffit condensate runs hug room perimeter baseboards
+    if (condWalls && condWalls.length > 0) {
+      for (const w of condWalls.slice(0, 16)) {
+        const isHoriz = Math.abs(w.end[0] - w.start[0]) >= Math.abs(w.end[1] - w.start[1])
+        if (isHoriz) {
+          const wz = w.start[1]
+          for (const off of [0.12, -0.12]) {
+            waypointSets.push([
+              [from[0], round2(wz + off)],
+              [to[0], round2(wz + off)],
+              [to[0], to[2]],
+            ])
+          }
+        } else {
+          const wx = w.start[0]
+          for (const off of [0.12, -0.12]) {
+            waypointSets.push([
+              [round2(wx + off), from[2]],
+              [round2(wx + off), to[2]],
+              [to[0], to[2]],
+            ])
+          }
+        }
+      }
     }
     // Obstacle-hugging lateral bypasses around blocking plumbing equipment (water heater, expansion tank),
     // floor-level dryer vents, or wide structural door/window headers
@@ -2759,18 +4566,105 @@ export function routeCondensateDrain(params: {
       )
     }
 
+    const minJoistBot =
+      roofEnvelope?.joistPlanes && roofEnvelope.joistPlanes.length > 0
+        ? Math.min(...roofEnvelope.joistPlanes.map((jp) => jp.joistBotY))
+        : roofEnvelope
+          ? roofEnvelope.wallH - 0.012
+          : startY
+    const gentleRatio = Math.max(0.135 / 12, minPlacementSlope / 12)
     const profiles: Array<{ runY: number; dropAtEnd: boolean; slopeRatio?: number }> = [
       { runY: startY, dropAtEnd: isAtticStart },
+      { runY: startY, dropAtEnd: isAtticStart, slopeRatio: gentleRatio },
     ]
-    if (roofEnvelope?.hasRoofAbove && isAtticStart && from[1] > roofEnvelope.wallH - 0.04) {
-      // Roof-safe attic drop profile: pitch down below eave ceiling height before approaching exterior eaves
-      const soffitRunY = round2(Math.min(from[1], roofEnvelope.wallH - 0.06))
-      if (soffitRunY > to[1] + 0.08) {
-        profiles.push({ runY: soffitRunY, dropAtEnd: true })
+    if (!isAtticStart && from[1] > to[1] + 0.05) {
+      // Slab/baseboard low-profile gravity drain (`<= 0.11m`) so floor-unit PVC drains never form a 25cm tripwire across open rooms
+      const slabStartY = round2(Math.min(from[1], Math.min(0.11, Math.max(to[1] + 0.025, to[1] + horizEstimateM * gentleRatio + 0.004))))
+      if (slabStartY > to[1] + 0.015) {
+        const dynSlabRatio = Math.max(gentleRatio, (slabStartY - to[1]) / Math.max(0.5, horizEstimateM * 1.15))
+        profiles.unshift({ runY: slabStartY, dropAtEnd: false, slopeRatio: Math.min(slopeRatio, dynSlabRatio) })
       }
-      const steeperRatio = Math.max(slopeRatio, (from[1] - (roofEnvelope.wallH - 0.06)) / Math.max(0.8, horizEstimateM * 0.75))
-      if (steeperRatio > slopeRatio + 0.005) {
-        profiles.push({ runY: from[1], dropAtEnd: true, slopeRatio: steeperRatio })
+    }
+    if (roofEnvelope?.hasRoofAbove && isAtticStart && from[1] > roofEnvelope.wallH - 0.04) {
+      // Attic-to-wall-cavity drop profile: slope gently inside the attic above ceiling joists to an inboard wall bay,
+      // drop vertically inside the wall cavity to `0.11m`, and pitch `0.11m -> to[1]` out the exterior wall!
+      if (condWalls && condWalls.length > 0) {
+        const clampWallSpan = (v: number, lo: number, hi: number): number =>
+          lo > hi ? round2((lo + hi) * 0.5) : round2(Math.max(lo, Math.min(hi, v)))
+        for (const w of condWalls) {
+          const isHoriz = Math.abs(w.end[0] - w.start[0]) >= Math.abs(w.end[1] - w.start[1])
+          const wallDropPts: Array<readonly [number, number]> = isHoriz
+            ? [
+                [clampWallSpan(from[0], Math.min(w.start[0], w.end[0]) + 0.25, Math.max(w.start[0], w.end[0]) - 0.25), w.start[1]],
+                [clampWallSpan(to[0], Math.min(w.start[0], w.end[0]) + 0.25, Math.max(w.start[0], w.end[0]) - 0.25), w.start[1]],
+              ]
+            : [
+                [w.start[0], clampWallSpan(from[2], Math.min(w.start[1], w.end[1]) + 0.25, Math.max(w.start[1], w.end[1]) - 0.25)],
+                [w.start[0], clampWallSpan(to[2], Math.min(w.start[1], w.end[1]) + 0.25, Math.max(w.start[1], w.end[1]) - 0.25)],
+              ]
+          for (const [wx, wz] of wallDropPts) {
+            const leg1 = Math.hypot(wx - from[0], wz - from[2])
+            const yAtWall = round2(from[1] - Math.max(0.01, leg1 * gentleRatio))
+            const leg2 = Math.hypot(to[0] - wx, to[2] - wz)
+            const lowWallY = round2(Math.min(0.11, Math.max(to[1] + 0.015, to[1] + leg2 * gentleRatio + 0.004)))
+            const wallCands: Vec3[][] = [
+              cleanPath([
+                from,
+                ...(Math.abs(wx - from[0]) > 0.05 && Math.abs(wz - from[2]) > 0.05
+                  ? [[wx, round2(from[1] - Math.abs(wx - from[0]) * gentleRatio), from[2]] as Vec3]
+                  : []),
+                [wx, yAtWall, wz],
+                [wx, lowWallY, wz],
+                ...(Math.abs(to[0] - wx) > 0.05 && Math.abs(to[2] - wz) > 0.05
+                  ? [[to[0], round2(lowWallY - Math.abs(to[0] - wx) * gentleRatio * 0.5), wz] as Vec3]
+                  : []),
+                to,
+              ]),
+            ]
+            for (const cand of wallCands) {
+              const candInBounds = withinXzBounds(cand)
+              if (xzBounds && !candInBounds) continue
+              const candFootprintOk = isFootprintOk(cand)
+              if (bestFootprintOk && !candFootprintOk) continue
+              const candRoofOk = isRoofOk(cand)
+              if (bestFootprintOk === candFootprintOk && bestRoofOk && !candRoofOk) continue
+              const candJoistOk = isJoistOk(cand)
+              if (bestFootprintOk === candFootprintOk && candRoofOk === bestRoofOk && bestJoistOk && !candJoistOk) continue
+              const c = checkClashes(cand)
+              const candConcealedOk = isConcealedOk(cand)
+              if (isBetterCond(candInBounds, candFootprintOk, candRoofOk, candJoistOk, c.length, candConcealedOk)) {
+                const slopeCheck = measureCondensateSlope(cand)
+                if (!slopeCheck.hasUphillSegment && (slopeCheck.horizontalDistFt < 1.0 || slopeCheck.overallSlopeInPerFt >= minPlacementSlope)) {
+                  best = cand
+                  clashes = c
+                  bestRoofOk = candRoofOk
+                  bestJoistOk = candJoistOk
+                  bestInBounds = candInBounds
+                  bestFootprintOk = candFootprintOk
+                  bestConcealedOk = candConcealedOk
+                  detoured = true
+                  if (isDone()) break
+                }
+              }
+            }
+            if (isDone()) break
+          }
+          if (isDone()) break
+        }
+      }
+      // Below-joist soffit drop profile: drop straight down vertically through a single 16" OC joist bay at `from`
+      // to `minJoistBot - 0.05` (strictly below ceiling joists AND low eave rafters), then slope gently to exterior wall!
+      for (const dropMargin of [0.05, 0.22, 0.36]) {
+        const soffitRunY = round2(Math.min(from[1], minJoistBot - dropMargin))
+        if (soffitRunY > to[1] + 0.08) {
+          profiles.push({ runY: soffitRunY, dropAtEnd: true, slopeRatio: gentleRatio })
+        }
+      }
+      if (!roofEnvelope.joistPlanes || roofEnvelope.joistPlanes.length === 0) {
+        const steeperRatio = Math.max(slopeRatio, (from[1] - (roofEnvelope.wallH - 0.06)) / Math.max(0.8, horizEstimateM * 0.75))
+        if (steeperRatio > slopeRatio + 0.005) {
+          profiles.push({ runY: from[1], dropAtEnd: true, slopeRatio: steeperRatio })
+        }
       }
     }
     if (!isAtticStart && from[1] > startY + 0.12) {
@@ -2783,38 +4677,90 @@ export function routeCondensateDrain(params: {
       }
     }
 
-    for (const prof of profiles) {
-      for (const wp of waypointSets) {
-        const cand = buildSlopedWithProfile(wp, prof.runY, prof.dropAtEnd, prof.slopeRatio ?? slopeRatio)
-        const candInBounds = withinXzBounds(cand)
-        if (xzBounds && !candInBounds) continue
+    if (!isDone()) {
+      for (const prof of profiles) {
+        for (const wp of waypointSets) {
+          const cand = buildSlopedWithProfile(wp, prof.runY, prof.dropAtEnd, prof.slopeRatio ?? slopeRatio)
+          const candInBounds = withinXzBounds(cand)
+          if (xzBounds && !candInBounds) continue
+          const candFootprintOk = isFootprintOk(cand)
+          if (bestFootprintOk && !candFootprintOk) continue
+          const candRoofOk = isRoofOk(cand)
+          if (bestFootprintOk === candFootprintOk && bestRoofOk && !candRoofOk) continue
+          const candJoistOk = isJoistOk(cand)
+          if (bestFootprintOk === candFootprintOk && candRoofOk === bestRoofOk && bestJoistOk && !candJoistOk) {
+            continue
+          }
+          const c = checkClashes(cand)
+          const candConcealedOk = isConcealedOk(cand)
+          if (isBetterCond(candInBounds, candFootprintOk, candRoofOk, candJoistOk, c.length, candConcealedOk)) {
+            const slopeCheck = measureCondensateSlope(cand)
+            if (!slopeCheck.hasUphillSegment && (slopeCheck.horizontalDistFt < 1.0 || slopeCheck.overallSlopeInPerFt >= minPlacementSlope)) {
+              best = cand
+              clashes = c
+              bestRoofOk = candRoofOk
+              bestJoistOk = candJoistOk
+              bestInBounds = candInBounds
+              bestFootprintOk = candFootprintOk
+              bestConcealedOk = candConcealedOk
+              detoured = true
+              if (isDone()) break
+            }
+          }
+        }
+        if (isDone()) break
+      }
+    }
+  }
+
+  const hasCondHardDefect =
+    !bestRoofOk ||
+    !bestJoistOk ||
+    !bestInBounds ||
+    !bestFootprintOk ||
+    clashes.length > irreducibleEndpointClashes
+
+  // Layer 2 gravity-slope legal-cavity rescue (`mode: 'gravity-slope'`, IMC 307.2.1): invoked only when fast geometric sweeps still have hard defects
+  if (hasCondHardDefect && cavityContext) {
+    const cavityCond = routeHvacViaLegalCavity({
+      cavityContext,
+      from,
+      to,
+      mode: 'gravity-slope',
+      ductHalfSpanM: 0.02,
+      clearanceM: 0.02,
+      minSlopeInPerFt: slopeInPerFt,
+      roofClearanceM: 0.06,
+      preferWallFollowing: !bestConcealedOk,
+      reserveOnCommit: false,
+      extraObstacles: obstacles,
+    })
+    if (cavityCond.path.length >= 2) {
+      const cand = cleanPath([...cavityCond.path])
+      const candInBounds = withinXzBounds(cand)
+      if (!xzBounds || candInBounds) {
         const candFootprintOk = isFootprintOk(cand)
-        if (bestFootprintOk && !candFootprintOk) continue
         const candRoofOk = isRoofOk(cand)
-        if (bestFootprintOk === candFootprintOk && bestRoofOk && !candRoofOk) continue
+        const candJoistOk = isJoistOk(cand)
         const c = checkClashes(cand)
-        const better =
-          (!bestInBounds && candInBounds) ||
-          (candInBounds === bestInBounds && !bestFootprintOk && candFootprintOk) ||
-          (candInBounds === bestInBounds && candFootprintOk === bestFootprintOk && !bestRoofOk && candRoofOk) ||
-          (candInBounds === bestInBounds &&
-            candFootprintOk === bestFootprintOk &&
-            candRoofOk === bestRoofOk &&
-            c.length < clashes.length)
-        if (better) {
+        const candConcealedOk = isConcealedOk(cand)
+        if (isBetterCond(candInBounds, candFootprintOk, candRoofOk, candJoistOk, c.length, candConcealedOk)) {
           const slopeCheck = measureCondensateSlope(cand)
-          if (!slopeCheck.hasUphillSegment && (slopeCheck.horizontalDistFt < 1.0 || slopeCheck.overallSlopeInPerFt >= minPlacementSlope)) {
+          if (
+            !slopeCheck.hasUphillSegment &&
+            (slopeCheck.horizontalDistFt < 1.0 || slopeCheck.overallSlopeInPerFt >= minPlacementSlope)
+          ) {
             best = cand
             clashes = c
             bestRoofOk = candRoofOk
+            bestJoistOk = candJoistOk
             bestInBounds = candInBounds
             bestFootprintOk = candFootprintOk
+            bestConcealedOk = candConcealedOk
             detoured = true
-            if (isDone()) break
           }
         }
       }
-      if (isDone()) break
     }
   }
 
