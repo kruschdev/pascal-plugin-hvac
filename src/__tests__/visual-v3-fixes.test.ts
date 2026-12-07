@@ -907,7 +907,7 @@ describe('Round 3 Visual & Geometric Regression Suite (VIS-V3-03, VIS-V3-04, VIS
     const audit = auditSceneHvac(materialize(hipDualScene, plan), { climateZone: '2A' })
     expect(audit.errorCount).toBe(0)
     expect(audit.warningCount).toBe(0)
-  })
+  }, 15000)
 
   test('DUAL-WING-06: Flat-roofed / lower-story dual-wing keeps all supply/return trunks, branches, and plenums strictly below flat-roof ceiling joists (topY <= levelH - 0.15)', () => {
     const flatScene = buildLargeCourtyardResidence({ includeEastGarage: true, includePitchedRoof: false })

@@ -802,4 +802,331 @@ describe('Priority #3 Obstacle-Aware Duct Routing & Structural/Bones Framing Cle
       expect(pathClearOfOpenRoomHang(d.path, walls, 2.74)).toBe(true)
     }
   }, 15000)
+
+  test('HVC-R1-1..5: pathClearOfOpenRoomHang catches diagonal/subdivided hangs, and buildAtticRoofEnvelope handles shallow 3:12 eaves, fallback roofs, Z-hips, 45-deg gables & full-width joist decks', () => {
+    const boxWalls = [
+      { start: [0, 0] as const, end: [8, 0] as const },
+      { start: [8, 0] as const, end: [8, 8] as const },
+      { start: [8, 8] as const, end: [0, 8] as const },
+      { start: [0, 8] as const, end: [0, 0] as const },
+    ]
+    // 1. Diagonal segment from attic (3.8m) to room register (2.1m): midY = 2.95 > ceilCutY (2.715), yet crosses open room!
+    expect(
+      pathClearOfOpenRoomHang(
+        [
+          [2.0, 3.8, 4.0],
+          [5.5, 2.1, 4.0],
+        ],
+        boxWalls,
+        2.74,
+      ),
+    ).toBe(false)
+    // 2. Subdivided 0.20m horizontal waypoints across middle of room (each <= 0.28m, cumulative 0.80m > 0.28m)
+    expect(
+      pathClearOfOpenRoomHang(
+        [
+          [3.0, 2.3, 4.0],
+          [3.2, 2.3, 4.0],
+          [3.4, 2.3, 4.0],
+          [3.6, 2.3, 4.0],
+          [3.8, 2.3, 4.0],
+        ],
+        boxWalls,
+        2.74,
+      ),
+    ).toBe(false)
+
+    // 3. Fallback roof (no explicit roof-segment nodes) catches rafter clash right below wallH + 0.05 at eave
+    const fallbackEnv = buildAtticRoofEnvelope(
+      { lvl: { id: 'lvl', type: 'level', height: 2.74 } },
+      'lvl',
+      { minX: 0, maxX: 8, minZ: 0, maxZ: 6 },
+      2.74,
+    )
+    expect(
+      pathClearOfRoof(
+        [
+          [1.0, 2.72, 0.08],
+          [7.0, 2.72, 0.08],
+        ],
+        fallbackEnv,
+        0.12,
+        0.14,
+        0.12,
+      ),
+    ).toBe(false)
+
+    // 4. Single 45-degree rotated gable is NOT misclassified as cross-gables, and joistHalfW covers full wall-to-wall width (excluding overhang deduction)
+    const rot45Env = buildAtticRoofEnvelope(
+      {
+        lvl: { id: 'lvl', type: 'level', height: 2.74 },
+        rs: {
+          id: 'rs',
+          type: 'roof-segment',
+          parentId: 'lvl',
+          roofType: 'gable',
+          width: 6.0,
+          depth: 5.0,
+          overhang: 0.45,
+          pitch: 14.04, // ~3:12 shallow pitch
+          rotation: [0, Math.PI / 4, 0],
+          position: [4.0, 2.74, 4.0],
+        } as unknown as SceneNodeLike,
+      },
+      'lvl',
+      { minX: 0, maxX: 8, minZ: 0, maxZ: 8 },
+      2.74,
+    )
+    expect(rot45Env.hasCrossGables).toBeUndefined()
+    expect(rot45Env.joistPlanes?.length).toBe(1)
+    // Width = 6.0 -> halfW = 3.0 -> localMaxX = 2.94 (NOT shrunk by 0.45m overhang to 2.49!)
+    expect(rot45Env.joistPlanes![0]!.localMaxX).toBeGreaterThan(2.9)
+    // Shallow 3:12 eave birdsmouth probe catches low rafter overhang right outside the rotated eave edge
+    expect(
+      pathClearOfRoof(
+        [
+          [5.85, 2.7, 5.85],
+          [6.1, 2.7, 6.1],
+        ],
+        rot45Env,
+        0.1,
+        0.14,
+        0.1,
+      ),
+    ).toBe(false)
+
+    // 5. Z-major hip wing (rotation = 0, depth > width) + X-major gable IS recognized as cross-gables
+    const crossHipEnv = buildAtticRoofEnvelope(
+      {
+        lvl: { id: 'lvl', type: 'level', height: 2.74 },
+        r_x: {
+          id: 'r_x',
+          type: 'roof-segment',
+          parentId: 'lvl',
+          roofType: 'gable',
+          width: 10.0,
+          depth: 6.0,
+          pitch: 22,
+          rotation: [0, 0, 0],
+          position: [5.0, 2.74, 3.0],
+        } as unknown as SceneNodeLike,
+        r_zhip: {
+          id: 'r_zhip',
+          type: 'roof-segment',
+          parentId: 'lvl',
+          roofType: 'hip',
+          width: 5.0,
+          depth: 9.0, // ridge runs along Z even at rotation = 0!
+          pitch: 22,
+          rotation: [0, 0, 0],
+          position: [2.5, 2.74, 7.5],
+        } as unknown as SceneNodeLike,
+      },
+      'lvl',
+      { minX: 0, maxX: 10, minZ: 0, maxZ: 12 },
+      2.74,
+    )
+    expect(crossHipEnv.hasCrossGables).toBe(true)
+    expect(crossHipEnv.ridgeSpines?.xs).toContain(2.5)
+  })
+
+  test('HVC-R3 & HVC-R4: far-offset routing never pulls toward X=0 when chaseBlockers is empty, attic saddles stay above joists, and condensate drains handle angled walls & high receptors', () => {
+    const farNodes: Record<string, SceneNodeLike> = {
+      lvl: { id: 'lvl', type: 'level', height: 2.74 },
+      w1: { id: 'w1', type: 'wall', parentId: 'lvl', start: [50, 20], end: [58, 20], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w2: { id: 'w2', type: 'wall', parentId: 'lvl', start: [58, 20], end: [58, 28], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w3: { id: 'w3', type: 'wall', parentId: 'lvl', start: [58, 28], end: [50, 28], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w4: { id: 'w4', type: 'wall', parentId: 'lvl', start: [50, 28], end: [50, 20], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      rs: {
+        id: 'rs',
+        type: 'roof-segment',
+        parentId: 'lvl',
+        roofType: 'gable',
+        width: 8.4,
+        depth: 8.4,
+        pitch: 26,
+        position: [54, 2.74, 24],
+      } as unknown as SceneNodeLike,
+    }
+    const farEnv = buildAtticRoofEnvelope(farNodes, 'lvl', { minX: 50, maxX: 58, minZ: 20, maxZ: 28 }, 2.74)
+    const farCav = createHvacLegalCavityContext(farNodes, 'lvl')
+    // Low obstacle (< wallH) so chaseBlockers is empty: route at X=[50..58] must NEVER stray near X=0!
+    const farRoute = routeHvacDuctRun({
+      from: [50.45, 2.1, 24.0],
+      to: [56.5, 3.1, 24.0],
+      plenumY: 3.1,
+      ductHalfSpanM: 0.1,
+      allowDiagonalBranch: false,
+      obstacles: [
+        {
+          id: 'low_blk',
+          category: 'plumbing',
+          label: 'Wall Pipe',
+          box: { minX: 50.2, maxX: 50.7, minY: 2.2, maxY: 2.65, minZ: 23.7, maxZ: 24.3 },
+        },
+      ],
+      roofEnvelope: farEnv,
+      cavityContext: farCav,
+      plenumLocation: 'attic',
+    })
+    for (const p of farRoute.path) {
+      expect(p[0]).toBeGreaterThanOrEqual(49.5)
+      expect(p[0]).toBeLessThanOrEqual(58.5)
+    }
+
+    // Attic-to-attic saddle (to[1] = 3.05 >= atticJoistTopSafeY) over mid-span attic trunk never plunges below ceiling joists
+    const atticToAttic = routeHvacDuctRun({
+      from: [51.5, 3.05, 24.0],
+      to: [54.42, 3.05, 24.5],
+      plenumY: 3.05,
+      ductHalfSpanM: 0.09,
+      allowDiagonalBranch: false,
+      obstacles: [
+        {
+          id: 'mid_trunk',
+          category: 'structural',
+          label: 'Blocking Trunk',
+          box: { minX: 53.9, maxX: 54.3, minY: 2.85, maxY: 3.22, minZ: 20.5, maxZ: 27.5 },
+        },
+      ],
+      roofEnvelope: farEnv,
+      cavityContext: farCav,
+      plenumLocation: 'attic',
+    })
+    expect(atticToAttic.clashes.length).toBe(0)
+    for (const p of atticToAttic.path) {
+      expect(p[1]).toBeGreaterThanOrEqual(2.85)
+    }
+
+    // Condensate drain from attic pan (3.15m) to 0.45m standpipe receptor with angled wall: 0 uphill segments
+    const angledNodes: Record<string, SceneNodeLike> = {
+      lvl: { id: 'lvl', type: 'level', height: 2.74 },
+      w_ang: { id: 'w_ang', type: 'wall', parentId: 'lvl', start: [0, 0], end: [6, 1.5], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_e: { id: 'w_e', type: 'wall', parentId: 'lvl', start: [6, 1.5], end: [6, 6], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_s: { id: 'w_s', type: 'wall', parentId: 'lvl', start: [6, 6], end: [0, 6], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_w: { id: 'w_w', type: 'wall', parentId: 'lvl', start: [0, 6], end: [0, 0], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      rs: { id: 'rs', type: 'roof-segment', parentId: 'lvl', roofType: 'gable', width: 6.4, depth: 6.4, pitch: 24, position: [3, 2.74, 3] } as unknown as SceneNodeLike,
+    }
+    const angEnv = buildAtticRoofEnvelope(angledNodes, 'lvl', { minX: 0, maxX: 6, minZ: 0, maxZ: 6 }, 2.74)
+    const angCav = createHvacLegalCavityContext(angledNodes, 'lvl')
+    const cond = routeCondensateDrain({
+      from: [3.0, 3.15, 3.0],
+      to: [5.0, 0.45, 1.25],
+      obstacles: [
+        {
+          id: 'blk_direct',
+          category: 'plumbing',
+          label: 'Attic Tank',
+          box: { minX: 3.4, maxX: 4.6, minY: 2.6, maxY: 3.4, minZ: 1.5, maxZ: 2.8 },
+        },
+      ],
+      roofEnvelope: angEnv,
+      cavityContext: angCav,
+    })
+    expect(cond.warnings.some((w) => /uphill/i.test(w))).toBe(false)
+    expect(cond.slopeInPerFt).toBeGreaterThanOrEqual(0.125)
+    for (let i = 1; i < cond.path.length; i++) {
+      expect(cond.path[i]![1]).toBeLessThanOrEqual(cond.path[i - 1]![1] + 1e-4)
+    }
+  })
+
+  test('HVC-A3..A5: multi-register vaulted room emits separated orthogonal wall registers, bedroom transfer grille avoids garage/bath walls, and ERV intake stays orthogonal under low eaves', () => {
+    const nodes: Record<string, SceneNodeLike> = {
+      lvl: { id: 'lvl', type: 'level', height: 2.74 } as unknown as SceneNodeLike,
+      // 12m x 8m house: West Garage [-4..0], Central Hall/Bedroom/Bath [0..4], East Vaulted Great Room [4..10]
+      w_gn: { id: 'w_gn', type: 'wall', parentId: 'lvl', start: [-4, 0], end: [0, 0], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_gw: { id: 'w_gw', type: 'wall', parentId: 'lvl', start: [-4, 0], end: [-4, 8], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_gs: { id: 'w_gs', type: 'wall', parentId: 'lvl', start: [-4, 8], end: [0, 8], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_gsep: { id: 'w_gsep', type: 'wall', parentId: 'lvl', start: [0, 0], end: [0, 8], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_hn: { id: 'w_hn', type: 'wall', parentId: 'lvl', start: [0, 0], end: [10, 0], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_he: { id: 'w_he', type: 'wall', parentId: 'lvl', start: [10, 0], end: [10, 8], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_hs: { id: 'w_hs', type: 'wall', parentId: 'lvl', start: [10, 8], end: [0, 8], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_spine: { id: 'w_spine', type: 'wall', parentId: 'lvl', start: [4, 0], end: [4, 8], height: 2.74, thickness: 0.16 } as unknown as SceneNodeLike,
+      w_br_s: { id: 'w_br_s', type: 'wall', parentId: 'lvl', start: [0, 4], end: [4, 4], height: 2.74, thickness: 0.14 } as unknown as SceneNodeLike,
+      w_bath_s: { id: 'w_bath_s', type: 'wall', parentId: 'lvl', start: [0, 6], end: [4, 6], height: 2.74, thickness: 0.14 } as unknown as SceneNodeLike,
+      z_gar: { id: 'z_gar', type: 'zone', parentId: 'lvl', name: 'Garage', polygon: [[-4, 0], [0, 0], [0, 8], [-4, 8]] } as unknown as SceneNodeLike,
+      // Bedroom shares North=Exterior, West=Garage, South=Bathroom, East=Vaulted Great Room (conditioned living space!)
+      z_br: { id: 'z_br', type: 'zone', parentId: 'lvl', name: 'Bedroom 1', polygon: [[0, 0], [4, 0], [4, 4], [0, 4]] } as unknown as SceneNodeLike,
+      z_bath: { id: 'z_bath', type: 'zone', parentId: 'lvl', name: 'Hall Bath', polygon: [[0, 4], [4, 4], [4, 6], [0, 6]] } as unknown as SceneNodeLike,
+      z_hall: { id: 'z_hall', type: 'zone', parentId: 'lvl', name: 'Hallway', polygon: [[0, 6], [4, 6], [4, 8], [0, 8]] } as unknown as SceneNodeLike,
+      // Split east spine wall vertex [4,4] & [4,6] on large 48 sqm Vaulted Great Room (>= 2 registers!)
+      z_great: {
+        id: 'z_great',
+        type: 'zone',
+        parentId: 'lvl',
+        name: 'Great Room',
+        polygon: [[4, 0], [10, 0], [10, 8], [4, 8], [4, 6], [4, 4]],
+      } as unknown as SceneNodeLike,
+      ceil_v: {
+        id: 'ceil_v',
+        type: 'ceiling',
+        parentId: 'lvl',
+        name: 'Great Room Vault',
+        vaulted: true,
+        polygon: [[4, 0], [10, 0], [10, 8], [4, 8]],
+        metadata: {
+          vaulted: true,
+          spanMin: 4,
+          spanMax: 10,
+          runMin: 0,
+          runMax: 8,
+          interiorSpringlineM: 2.74,
+          peakHeightM: 4.5,
+          collarTieTopY: 4.45, // zero collar-tie chase headroom -> forces high-sidewall perimeter registers
+        },
+      } as unknown as SceneNodeLike,
+      r_flat: {
+        id: 'r_flat',
+        type: 'roof-segment',
+        parentId: 'lvl',
+        roofType: 'hip',
+        width: 14.2,
+        depth: 8.2,
+        overhang: 0.75, // deep low-pitched eave overhang tests ERV Pass-2 orthogonality too!
+        pitch: 18,
+        position: [3, 2.74, 4],
+      } as unknown as SceneNodeLike,
+    }
+
+    const plan = planHvacAutoPopulate(nodes, {
+      levelId: 'lvl',
+      climateZone: '4A',
+      systemType: 'split-heat-pump',
+      includeErv: true,
+    })
+
+    // 1. Multi-register vaulted Great Room supply wall registers must NOT stack at identical coordinates (pairwise >= 0.7m)
+    const greatTerms = plan.terminals.filter(
+      (t) => t.roomName === 'Great Room' && t.terminalKind === 'supply-wall-register',
+    )
+    expect(greatTerms.length).toBeGreaterThanOrEqual(2)
+    for (let i = 0; i < greatTerms.length; i++) {
+      for (let j = i + 1; j < greatTerms.length; j++) {
+        expect(
+          Math.hypot(
+            greatTerms[i]!.position[0] - greatTerms[j]!.position[0],
+            greatTerms[i]!.position[2] - greatTerms[j]!.position[2],
+          ),
+        ).toBeGreaterThan(0.7)
+      }
+    }
+
+    // 2. Bedroom 1 transfer grille avoids West Garage (X~0), North Exterior (Z~0), and South Bathroom (Z~4), picking East Great Room wall (X ~ 3.87)
+    const transfer = plan.terminals.find((t) => t.terminalKind === 'transfer-grille' && t.roomName === 'Bedroom 1')
+    expect(transfer).toBeDefined()
+    expect(transfer!.position[0]).toBeGreaterThan(3.5)
+
+    // 3. Every supply branch & ERV duct segment exists and is strictly orthogonal in XZ (zero diagonal 3D stubs!)
+    const supplyRuns = plan.ductRuns.filter((d) => d.system === 'supply-branch')
+    const ervRuns = plan.ductRuns.filter((d) => d.system === 'fresh-air-erv')
+    expect(supplyRuns.length).toBeGreaterThan(0)
+    expect(ervRuns.length).toBeGreaterThan(0)
+    for (const d of [...supplyRuns, ...ervRuns]) {
+      for (let i = 1; i < d.path.length; i++) {
+        const dx = Math.abs(d.path[i]![0] - d.path[i - 1]![0])
+        const dz = Math.abs(d.path[i]![2] - d.path[i - 1]![2])
+        expect(Math.min(dx, dz)).toBeLessThan(0.03)
+      }
+    }
+  })
 })
