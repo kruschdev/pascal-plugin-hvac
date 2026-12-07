@@ -1,12 +1,21 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  type FramingMemberObstacle,
+  type FramingSegmentObstacle,
   type SceneNodeLike,
+  auditDuctFramingClashes,
+  auditSceneHvac,
+  buildSceneLevelElevationMap,
   computeDuctFramingClearances,
   extractHvacFramingContext,
   extractHvacObstacles,
+  extractVaultedCeilingVolumes,
   extractWallSegments,
+  inferLevelCeilingJoistGrid,
+  planHvacAutoPopulate,
   routeCondensateDrain,
   routeHvacDuctRun,
+  snapRiserToJoistBay,
 } from '../imc'
 
 describe('Priority #3 Obstacle-Aware Duct Routing & Structural/Bones Framing Clearances', () => {
@@ -153,5 +162,260 @@ describe('Priority #3 Obstacle-Aware Duct Routing & Structural/Bones Framing Cle
       framingContext: ctx,
     })
     expect(soffitClearances.some((c) => c.memberKind === 'dropped-soffit')).toBe(true)
+  })
+
+  test('3D framing-clash auditor, 16" OC joist-bay snapping, eave rafter clearance & vaulted ceiling keep-out', () => {
+    const nodes: Record<string, SceneNodeLike> = {
+      lvl_1: { id: 'lvl_1', type: 'level', elevation: 0, height: 2.743 },
+      roof_west: {
+        id: 'roof_west',
+        type: 'roof-segment',
+        parentId: 'lvl_1',
+        roofType: 'gable',
+        position: [-4, 2.743, 0],
+        rotation: 0,
+        width: 8,
+        depth: 8,
+        pitch: 30,
+        overhang: 0.3,
+      } as any,
+      roof_vault: {
+        id: 'roof_vault',
+        type: 'roof-segment',
+        parentId: 'lvl_1',
+        roofType: 'gable',
+        position: [3, 2.743, 0],
+        rotation: Math.PI / 2,
+        width: 8,
+        depth: 6,
+        pitch: 30,
+        overhang: 0.3,
+      } as any,
+      z_hall: {
+        id: 'z_hall',
+        type: 'zone',
+        parentId: 'lvl_1',
+        name: 'West Hallway',
+        polygon: [
+          [-5, -2],
+          [-1, -2],
+          [-1, 2],
+          [-5, 2],
+        ],
+      } as any,
+      z_bed: {
+        id: 'z_bed',
+        type: 'zone',
+        parentId: 'lvl_1',
+        name: 'Primary Bedroom',
+        polygon: [
+          [-8, -4],
+          [-5, -4],
+          [-5, 4],
+          [-8, 4],
+        ],
+      } as any,
+      z_great: {
+        id: 'z_great',
+        type: 'zone',
+        parentId: 'lvl_1',
+        name: 'Great Room',
+        polygon: [
+          [0, -4],
+          [6, -4],
+          [6, 4],
+          [0, 4],
+        ],
+      } as any,
+      ceil_great: {
+        id: 'ceil_great',
+        type: 'ceiling',
+        parentId: 'lvl_1',
+        height: 2.743,
+        polygon: [
+          [0, -4],
+          [6, -4],
+          [6, 4],
+          [0, 4],
+        ],
+        metadata: {
+          vaulted: true,
+          ridgeAxis: 'z',
+          ridgeCenterCoord: 3,
+          spanMin: 0,
+          spanMax: 6,
+          runMin: -4,
+          runMax: 4,
+          interiorSpringlineM: 2.743,
+          peakHeightM: 4.4,
+          flatStripWidthM: 0.9,
+        },
+      } as any,
+    }
+
+    // 1. Vault extraction & 16" OC joist-bay snapping
+    const vaults = extractVaultedCeilingVolumes(nodes, 'lvl_1')
+    expect(vaults.length).toBe(1)
+    expect(vaults[0]!.peakHeightM).toBeCloseTo(4.4, 2)
+
+    const grid = inferLevelCeilingJoistGrid(nodes, 'lvl_1')
+    expect(grid).not.toBeNull()
+    expect(grid!.spacingM).toBeCloseTo(0.4064, 3)
+    // Exact joist line (-8 + 0.08 + 2*0.4064 = -7.1072) snaps cleanly inside a clear 16" OC joist bay!
+    const snapped = snapRiserToJoistBay([-7.107, 0.5], 0.28, grid)
+    expect(snapped.shiftedM).toBeGreaterThan(0.05)
+    expect(snapped.fitsInBay).toBe(true)
+
+    // 2. 3D OBB + radial clash auditor catches both segment (rafter/joist) and box (wall-stud) collisions
+    const obstacles: FramingSegmentObstacle[] = [
+      {
+        id: 'rafter_1',
+        role: 'common-rafter',
+        nominalSize: '2x8',
+        start: [-4, 3.1, -3],
+        end: [-4, 3.1, 3],
+        widthM: 0.038,
+        depthM: 0.184,
+      },
+      {
+        id: 'stud_box_1',
+        role: 'wall-stud',
+        geomKind: 'box',
+        nominalSize: '2x6',
+        center: [-2, 1.35, 0],
+        size: [0.038, 2.6, 0.14],
+        rotY: 0,
+      },
+    ]
+    const badDuct: SceneNodeLike = {
+      id: 'd_clash',
+      type: 'hvac:duct-run',
+      name: 'Clashing Branch',
+      shape: 'round',
+      diameter: 8,
+      insulationR: 8,
+      path: [
+        [-6, 3.1, 0],
+        [-2, 3.1, 0],
+        [-2, 1.2, 0],
+      ],
+    } as any
+    const clashes = auditDuctFramingClashes([badDuct], obstacles)
+    expect(clashes.some((c) => c.framingMemberId === 'rafter_1')).toBe(true)
+    expect(clashes.some((c) => c.framingMemberId === 'stud_box_1')).toBe(true)
+
+    const auditWithFraming = auditSceneHvac(
+      { ...nodes, d_clash: badDuct },
+      { climateZone: '4A', framingObstacles: obstacles },
+    )
+    expect(auditWithFraming.findings.some((f) => f.codeRef.includes('IMC 603.1'))).toBe(true)
+
+    // 3. Auto-populate places Central Return in flat West Hallway (never vaulted Great Room!)
+    const plan = planHvacAutoPopulate(nodes, {
+      levelId: 'lvl_1',
+      climateZone: '4A',
+      systemType: 'split-heat-pump',
+    })
+    const returnGrille = plan.terminals.find((n) => n.terminalKind === 'return-grille')
+    expect(returnGrille).toBeDefined()
+    expect(returnGrille!.position[0]).toBeLessThan(0) // strictly in flat West Hallway, outside [0..6] vaulted Great Room!
+  })
+
+  test('exact capsule-vs-OBB distance catches Z-major box & deep LVL beam clashes, honors upHint/collinear/NaN guards, and accumulates explicit multi-story elevations', () => {
+    const obstacles: FramingMemberObstacle[] = [
+      {
+        id: 'plate_z',
+        role: 'wall-top-plate',
+        geomKind: 'box',
+        center: [0, 2.7, 0],
+        size: [0.14, 0.038, 4.0],
+        rotY: 0,
+      },
+      {
+        id: 'deep_lvl_beam',
+        role: 'ridge-beam',
+        geomKind: 'segment',
+        start: [-3, 3.0, 0],
+        end: [3, 3.0, 0],
+        widthM: 0.09,
+        depthM: 0.6, // spans Y = [2.70, 3.30]
+        upHint: [0, 1, 0],
+      },
+      {
+        id: 'collinear_uphint_beam',
+        role: 'collar-tie',
+        geomKind: 'segment',
+        start: [0, 3.5, 0],
+        end: [2.4, 3.5, 1.8],
+        widthM: 0.045,
+        depthM: 0.184,
+        upHint: [0.8, 0, 0.6], // collinear with tangent -> must fall back cleanly without NaN/skew!
+      },
+      {
+        id: 'nan_corrupt_obs',
+        role: 'stud',
+        geomKind: 'box',
+        center: [Number.NaN, 1.2, 0],
+        size: [0.038, 2.4, 0.14],
+      },
+    ]
+
+    const zPlateRoundDuct: SceneNodeLike = {
+      id: 'd_zplate',
+      type: 'hvac:duct-run',
+      shape: 'round',
+      diameter: 8,
+      insulationR: 0,
+      path: [
+        [-1, 2.7, 1.5],
+        [1, 2.7, 1.5],
+      ],
+    } as any
+
+    const deepBeamRoundDuct: SceneNodeLike = {
+      id: 'd_deep_beam',
+      type: 'hvac:duct-run',
+      shape: 'round',
+      diameter: 6,
+      insulationR: 0,
+      path: [
+        [0, 2.72, -1],
+        [0, 2.72, 1],
+      ],
+    } as any
+
+    const clearCornerRoundDuct: SceneNodeLike = {
+      id: 'd_clear_corner',
+      type: 'hvac:duct-run',
+      shape: 'round',
+      diameter: 6, // R = 0.0762m
+      insulationR: 0,
+      path: [
+        // Passes diagonally outside deep_lvl_beam corner (z = 0.045 + 0.06, y = 2.70 - 0.06): Euclidean dist = hypot(0.06, 0.06) = 0.0849m > 0.0762m!
+        [-2.8, 2.64, 0.105],
+        [-2.0, 2.64, 0.105],
+      ],
+    } as any
+
+    const clashes = auditDuctFramingClashes([zPlateRoundDuct, deepBeamRoundDuct, clearCornerRoundDuct], obstacles)
+    const plateClash = clashes.find((c) => c.ductRunId === 'd_zplate' && c.framingMemberId === 'plate_z')
+    expect(plateClash).toBeDefined()
+    expect(plateClash!.overlapM).toBeGreaterThan(0.11)
+    expect(plateClash!.position[2]).toBeCloseTo(1.5, 2)
+
+    const beamClash = clashes.find((c) => c.ductRunId === 'd_deep_beam' && c.framingMemberId === 'deep_lvl_beam')
+    expect(beamClash).toBeDefined()
+    expect(beamClash!.overlapM).toBeGreaterThan(0.08)
+
+    expect(clashes.some((c) => c.ductRunId === 'd_clear_corner')).toBe(false)
+
+    // Multi-story explicit elevation + missing level index insertion-order preservation
+    const elevMap = buildSceneLevelElevationMap({
+      b1: { id: 'b1', type: 'building', position: [0, 0, 0], children: ['l_base', 'l_upper'] } as any,
+      l_base: { id: 'l_base', type: 'level', parentId: 'b1', elevation: 0.5, height: 3.0 } as any,
+      l_upper: { id: 'l_upper', type: 'level', parentId: 'b1', height: 2.8 } as any,
+    })
+    expect(elevMap.get('l_base')).toBeCloseTo(0.5, 4)
+    expect(elevMap.get('l_upper')).toBeCloseTo(3.5, 4)
   })
 })

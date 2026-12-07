@@ -10,7 +10,9 @@ import {
   evaluatePlacementCandidate,
 } from '@kruschdev/pascal-mep-kernel'
 import {
+  type FramingMemberObstacle,
   type SceneNodeLike,
+  auditDuctFramingClashes,
   belongsToLevel,
   resolveNodeLevelId,
 } from './framing-interop'
@@ -87,6 +89,7 @@ export function auditSceneHvac(
     codeEdition?: CodeEdition
     climateZone?: ClimateZone
     occupancy?: OccupancyType
+    framingObstacles?: ReadonlyArray<FramingMemberObstacle>
   } = {},
 ): HvacAuditResult {
   const codeEdition = options.codeEdition ?? 'IMC-2021'
@@ -103,14 +106,17 @@ export function auditSceneHvac(
   )
   const occupancy: OccupancyType = options.occupancy ?? (inferredCommercial ? 'commercial' : 'residential')
   const cacheKey = `${codeEdition}|${climateZone}|${occupancy}`
+  const hasFramingObstacles = Boolean(options.framingObstacles && options.framingObstacles.length > 0)
 
   let byKey = auditCache.get(nodes)
   if (!byKey) {
     byKey = new Map()
     auditCache.set(nodes, byKey)
   }
-  const cached = byKey.get(cacheKey)
-  if (cached) return cached
+  if (!hasFramingObstacles) {
+    const cached = byKey.get(cacheKey)
+    if (cached) return cached
+  }
 
   const findings: HvacAuditFinding[] = []
   let seq = 1
@@ -885,6 +891,21 @@ export function auditSceneHvac(
     }
   }
 
+  if (options.framingObstacles && options.framingObstacles.length > 0 && ductRuns.length > 0) {
+    const framingClashes = auditDuctFramingClashes(ductRuns, options.framingObstacles, 0.008, nodes)
+    for (const clash of framingClashes) {
+      push({
+        severity: 'error',
+        codeRef: clash.codeRef,
+        title: `Duct-framing clash with ${clash.framingMemberKind} (${Math.round(clash.overlapM * 1000)} mm overlap)`,
+        detail: clash.detail,
+        suggestedFix:
+          'Reroute duct run into an adjacent clear joist/stud bay, step beneath sloped rafter undersides, or frame a code-compliant headered opening.',
+        nodeIds: [clash.ductRunId, clash.framingMemberId],
+      })
+    }
+  }
+
   const result: HvacAuditResult = {
     codeEdition,
     climateZone,
@@ -893,6 +914,8 @@ export function auditSceneHvac(
     infoCount: findings.filter((f) => f.severity === 'info').length,
     findings,
   }
-  byKey.set(cacheKey, result)
+  if (!hasFramingObstacles) {
+    byKey.set(cacheKey, result)
+  }
   return result
 }

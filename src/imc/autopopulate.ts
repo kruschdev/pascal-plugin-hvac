@@ -29,7 +29,10 @@ import {
   type Vec3,
   belongsToLevel,
   extractHvacFramingContext,
+  extractVaultedCeilingVolumes,
   getHvacEquipmentElectricalDemand,
+  inferLevelCeilingJoistGrid,
+  snapRiserToJoistBay,
 } from './framing-interop'
 import {
   type DetectedFurnishingHvacItem,
@@ -1845,9 +1848,36 @@ export function planHvacAutoPopulate(
     rooms: rawRooms,
   })
   const framingCtx = extractHvacFramingContext(nodes, levelId)
-  const ceilingJoistClearM = framingCtx.framingPresent
-    ? round2(Math.max(0.18, Math.min(0.42, framingCtx.joistDepthIn * INCHES_TO_METERS)))
-    : 0.2
+  const levelJoistGrid = inferLevelCeilingJoistGrid(nodes, levelId)
+  const vaultedVolumes = extractVaultedCeilingVolumes(nodes, levelId)
+  const vaultedObstacleBoxes = vaultedVolumes.map((vv, vIdx) => {
+    let vMinX = Number.POSITIVE_INFINITY
+    let vMaxX = Number.NEGATIVE_INFINITY
+    let vMinZ = Number.POSITIVE_INFINITY
+    let vMaxZ = Number.NEGATIVE_INFINITY
+    for (const [vx, vz] of vv.polygon) {
+      if (vx < vMinX) vMinX = vx
+      if (vx > vMaxX) vMaxX = vx
+      if (vz < vMinZ) vMinZ = vz
+      if (vz > vMaxZ) vMaxZ = vz
+    }
+    return {
+      id: `hvac-vaulted-ceiling-vol-${vIdx}`,
+      label: `Vaulted Ceiling (${vv.roomName ?? vv.ceilingId})`,
+      category: 'structural' as const,
+      polygon: vv.polygon,
+      collarTieTopY: vv.collarTieTopY,
+      peakY: vv.peakHeightM,
+      box: {
+        minX: vMinX,
+        maxX: vMaxX,
+        minY: 0,
+        maxY: vv.collarTieTopY,
+        minZ: vMinZ,
+        maxZ: vMaxZ,
+      },
+    }
+  })
   const lowerLevels = resolveLowerWalledLevels(nodes, levelId)
   const indoorBounds: XzBounds2D = {
     minX: bounds.maxX - bounds.minX > 0.35 ? round2(bounds.minX + 0.15) : round2(bounds.minX),
@@ -1880,6 +1910,16 @@ export function planHvacAutoPopulate(
     return { xs, zs }
   })()
   const roofEnvelope = buildAtticRoofEnvelope(nodes, levelId, bounds, levelH)
+  const hasPitchedAtticAbove =
+    roofEnvelope.hasRoofAbove && !roofEnvelope.isFlatRoof && roofEnvelope.pitchRiseOver12 > 0
+  const ceilingJoistClearM = round2(
+    Math.max(
+      hasPitchedAtticAbove ? 0.19 : 0,
+      framingCtx.framingPresent
+        ? Math.max(0.18, Math.min(0.42, framingCtx.joistDepthIn * INCHES_TO_METERS))
+        : 0.2,
+    ),
+  )
   const atticRoof = plenumLocation === 'attic' && roofEnvelope.hasRoofAbove ? roofEnvelope : undefined
   const overheadRoof = roofEnvelope.hasRoofAbove && systemType !== 'rooftop-package' ? roofEnvelope : undefined
   const ridgeCenterX = roofEnvelope.ridgeAlongX ? bounds.cx : roofEnvelope.center
@@ -2767,7 +2807,64 @@ export function planHvacAutoPopulate(
     const zWallMinZ = zone.zoneWallMinZ
     const zWallMaxZ = zone.zoneWallMaxZ
     const zSpines = zone.zoneSpines
-    const zObstacles = priorZoneObstacles.length > 0 ? [...obstacles, ...priorZoneObstacles] : obstacles
+    const vaultKeepoutObstacles: HvacObstacle[] = vaultedObstacleBoxes.map(({ id, label, category, box }) => ({
+      id,
+      label,
+      category,
+      box,
+    }))
+    // Stepped roof-segment ceiling-joist keepout: when a pitched roof-segment sits at posY > levelH + 0.06
+    // (e.g. 10'-5.5" center gable adjacent to 9'-0" side wings), its 2x8 ceiling joists occupy [posY - 0.015, posY + 0.175]
+    // so attic ducts from 9'-0" wings step cleanly under (< posY - 0.02) or over (> posY + 0.18) the stepped joist plane!
+    const steppedJoistObstacles: HvacObstacle[] = []
+    for (const rn of all) {
+      if (!rn || rn.visible === false || rn.type !== 'roof-segment' || !belongsToLevel(nodes, rn, levelId)) continue
+      const rRec = rn as Record<string, unknown>
+      const rMeta = rRec.metadata && typeof rRec.metadata === 'object' ? (rRec.metadata as Record<string, unknown>) : null
+      if (rMeta?.valleyClip || rMeta?.openSides || rRec.roofType === 'flat') continue
+      const rPos = Array.isArray(rn.position) ? rn.position : null
+      const posY = rPos && typeof rPos[1] === 'number' && Number.isFinite(rPos[1]) ? rPos[1] : levelH
+      if (posY <= levelH + 0.06) continue
+      const rpx = rPos && typeof rPos[0] === 'number' && Number.isFinite(rPos[0]) ? rPos[0] : bounds.cx
+      const rpz = rPos && typeof rPos[2] === 'number' && Number.isFinite(rPos[2]) ? rPos[2] : bounds.cz
+      const rw = typeof rRec.width === 'number' && Number.isFinite(rRec.width) ? rRec.width : 4
+      const rd = typeof rRec.depth === 'number' && Number.isFinite(rRec.depth) ? rRec.depth : 4
+      const nClip = typeof rMeta?.northClipRun === 'number' ? rMeta.northClipRun : rd / 2
+      const sClip = typeof rMeta?.southClipRun === 'number' ? rMeta.southClipRun : rd / 2
+      const rawRot = rRec.rotation
+      const rotY =
+        typeof rawRot === 'number' && Number.isFinite(rawRot)
+          ? rawRot
+          : Array.isArray(rawRot) && typeof rawRot[1] === 'number' && Number.isFinite(rawRot[1])
+            ? rawRot[1]
+            : 0
+      const cosR = Math.cos(rotY)
+      const sinR = Math.sin(rotY)
+      const localCz = (sClip - nClip) * 0.5
+      const localHalfD = Math.max(0, (sClip + nClip) * 0.5)
+      const worldCx = rpx + localCz * sinR
+      const worldCz = rpz + localCz * cosR
+      const halfX = (rw * 0.5) * Math.abs(cosR) + localHalfD * Math.abs(sinR)
+      const halfZ = (rw * 0.5) * Math.abs(sinR) + localHalfD * Math.abs(cosR)
+      steppedJoistObstacles.push({
+        id: `hvac-stepped-ceiling-joists-${rn.id}`,
+        label: `Stepped Ceiling Joists (${rn.name ?? rn.id})`,
+        category: 'structural',
+        box: {
+          minX: worldCx - halfX,
+          maxX: worldCx + halfX,
+          minY: posY - 0.015,
+          maxY: posY + 0.175,
+          minZ: worldCz - halfZ,
+          maxZ: worldCz + halfZ,
+        },
+      })
+    }
+    const baseZoneObstacles = priorZoneObstacles.length > 0 ? [...obstacles, ...priorZoneObstacles] : obstacles
+    const zObstacles =
+      vaultKeepoutObstacles.length > 0 || steppedJoistObstacles.length > 0
+        ? [...baseZoneObstacles, ...vaultKeepoutObstacles, ...steppedJoistObstacles]
+        : baseZoneObstacles
     const eqStartIdx = equipment.length
     const plStartIdx = plenums.length
     const ductStartIdx = ductRuns.length
@@ -4779,6 +4876,70 @@ export function planHvacAutoPopulate(
         const rSpanX = Number.isFinite(rMaxX - rMinX) ? Math.max(0.8, rMaxX - rMinX) : 3.0
         const rSpanZ = Number.isFinite(rMaxZ - rMinZ) ? Math.max(0.8, rMaxZ - rMinZ) : 3.0
         const placedInRoomObstacles: typeof zObstacles = []
+        const roomVaultVol = vaultedObstacleBoxes.find(
+          (vv) =>
+            pointInPolygon2D(room.centroid[0], room.centroid[1], vv.polygon) ||
+            room.polygon.some(([vx, vz]) =>
+              pointInPolygon2D(
+                vx + (room.centroid[0] - vx) * 0.2,
+                vz + (room.centroid[1] - vz) * 0.2,
+                vv.polygon,
+              ),
+            ),
+        )
+        const collarTieChaseBaseY = roomVaultVol ? round2(roomVaultVol.collarTieTopY + 0.04) : null
+        const collarTieRafterY =
+          roomVaultVol && atticRoof && typeof atticRoof.rafterBottomY === 'function'
+            ? atticRoof.rafterBottomY(room.centroid[0], room.centroid[1])
+            : 0
+        const hasVerifiedCollarTieChase = Boolean(
+          roomVaultVol &&
+            atticRoof &&
+            collarTieChaseBaseY !== null &&
+            collarTieRafterY - roomVaultVol.collarTieTopY >= 0.35,
+        )
+        const snapTo16InOcBay = (coord: number, originCoord: number): number => {
+          const spacingM = 16 * INCHES_TO_METERS
+          const bayIdx = Math.round((coord - originCoord) / spacingM - 0.5)
+          return round2(originCoord + (bayIdx + 0.5) * spacingM)
+        }
+        const pullDiffuserInboardFromEave = (tx: number, tz: number): [number, number] => {
+          if (!zUseTrueAtticPlenum || !atticRoof || atticRoof.isFlatRoof || typeof atticRoof.rafterBottomY !== 'function') {
+            return [tx, tz]
+          }
+          const evalRafterY = atticRoof.rafterBottomY
+          const minRafterNeed = levelH + ceilingJoistClearM + 2 * branchHalfSpan + 0.04
+          const curRafterY = evalRafterY(tx, tz)
+          if (curRafterY >= minRafterNeed) return [tx, tz]
+          const alongX = atticRoof.ridgeAlongX
+          const pMin = alongX ? rMinZ : rMinX
+          const pMax = alongX ? rMaxZ : rMaxX
+          if (!Number.isFinite(pMin) || !Number.isFinite(pMax) || pMax - pMin < 0.4) return [tx, tz]
+          let bestPt: [number, number] | null = null
+          let bestDist = Number.POSITIVE_INFINITY
+          let highestPt: [number, number] = [tx, tz]
+          let highestRafterY = curRafterY
+          const samples = 20
+          for (let s = 1; s < samples; s++) {
+            const cand = round2(pMin + ((pMax - pMin) * s) / samples)
+            const cx = alongX ? tx : cand
+            const cz = alongX ? cand : tz
+            if (!pointInPolygon2D(cx, cz, room.polygon)) continue
+            const ry = evalRafterY(cx, cz)
+            if (ry > highestRafterY + 0.02) {
+              highestRafterY = ry
+              highestPt = [cx, cz]
+            }
+            if (ry >= minRafterNeed) {
+              const d = Math.hypot(cx - tx, cz - tz)
+              if (d < bestDist) {
+                bestDist = d
+                bestPt = [cx, cz]
+              }
+            }
+          }
+          return bestPt ?? highestPt
+        }
 
         for (let i = 0; i < regCount; i++) {
           const placed = placedSupplyGrates[i]
@@ -4787,6 +4948,7 @@ export function planHvacAutoPopulate(
           let regRot = 0
           let regName = `${room.name} Supply ${regCount > 1 ? `#${i + 1} ` : ''}(${cfmEach} CFM)`
           let branchToPos: Vec3
+          let branchCustomPlenumY: number | null = null
           if (placed && placed.role.role === 'terminal') {
             adoptedFurnishingIds.add(placed.sourceId)
             regPos = placed.position
@@ -4820,21 +4982,80 @@ export function planHvacAutoPopulate(
                 targetX = room.centroid[0] + (i - (regCount - 1) / 2) * stepX
               }
             }
-            const regRes = findClearSpotForRiser({
-              baseX: targetX,
-              baseZ: targetZ,
-              y0: Math.min(termY, branchEndY),
-              y1: Math.max(termY, plenumY),
-              clashSpan: branchHalfSpan,
-              obstacles: placedInRoomObstacles.length > 0 ? [...zObstacles, ...placedInRoomObstacles] : zObstacles,
-              bounds: zBounds,
-              minFloorClearanceM: Math.max(0.32, branchHalfSpan + 0.1),
-              insidePolygon: room.polygon,
-              excludePolygons: garagePolygons,
-            })
-            const [regX, regZ] = regRes.spot
-            regPos = [regX, termY, regZ]
-            branchToPos = [regPos[0], branchEndY, regPos[2]]
+            if (roomVaultVol && !hasVerifiedCollarTieChase) {
+              regKind = 'supply-wall-register'
+              const highWallY = round2(Math.min(levelH - 0.25, 2.25))
+              const trunkRef = supplyTrunks[0]?.path[0] ?? [room.centroid[0], plenumY, room.centroid[1]]
+              let bestWx = targetX
+              let bestWz = targetZ
+              let bestWDist = Number.POSITIVE_INFINITY
+              for (let vi = 0; vi < room.polygon.length; vi++) {
+                const a = room.polygon[vi]!
+                const b = room.polygon[(vi + 1) % room.polygon.length]!
+                const mx = round2((a[0] + b[0]) / 2 + (room.centroid[0] - (a[0] + b[0]) / 2) * 0.12)
+                const mz = round2((a[1] + b[1]) / 2 + (room.centroid[1] - (a[1] + b[1]) / 2) * 0.12)
+                if (!pointInPolygon2D(mx, mz, room.polygon)) continue
+                const d = Math.hypot(mx - trunkRef[0], mz - trunkRef[2])
+                if (d < bestWDist) {
+                  bestWDist = d
+                  bestWx = mx
+                  bestWz = mz
+                }
+              }
+              regPos = [bestWx, highWallY, bestWz]
+              branchToPos = [bestWx, highWallY, bestWz]
+            } else {
+              const [inbX, inbZ] = pullDiffuserInboardFromEave(targetX, targetZ)
+              targetX = inbX
+              targetZ = inbZ
+              if (roomVaultVol && hasVerifiedCollarTieChase && collarTieChaseBaseY !== null && atticRoof) {
+                if (atticRoof.ridgeAlongX) {
+                  targetX = snapTo16InOcBay(targetX, bounds.minX)
+                } else {
+                  targetZ = snapTo16InOcBay(targetZ, bounds.minZ)
+                }
+                branchCustomPlenumY = round2(collarTieChaseBaseY + branchHalfSpan + 0.02)
+              }
+              const activeDiffObs =
+                placedInRoomObstacles.length > 0 ? [...zObstacles, ...placedInRoomObstacles] : zObstacles
+              const regY0 = Math.min(termY, branchEndY)
+              const regY1 = Math.max(termY, plenumY)
+              const regRes = findClearSpotForRiser({
+                baseX: targetX,
+                baseZ: targetZ,
+                y0: regY0,
+                y1: regY1,
+                clashSpan: branchHalfSpan,
+                obstacles: activeDiffObs,
+                bounds: zBounds,
+                minFloorClearanceM: Math.max(0.32, branchHalfSpan + 0.1),
+                insidePolygon: room.polygon,
+                excludePolygons: garagePolygons,
+              })
+              const snappedDiff =
+                zUseTrueAtticPlenum && !roomVaultVol
+                  ? snapRiserToJoistBay(regRes.spot, branchHalfSpan * 2, levelJoistGrid, room.polygon)
+                  : null
+              const snappedDiffClear =
+                snappedDiff !== null &&
+                pointInPolygon2D(snappedDiff.positionXZ[0], snappedDiff.positionXZ[1], room.polygon) &&
+                !garagePolygons.some((gp) => pointInPolygon2D(snappedDiff.positionXZ[0], snappedDiff.positionXZ[1], gp)) &&
+                detectHvacClashes(
+                  [
+                    [snappedDiff.positionXZ[0], regY0, snappedDiff.positionXZ[1]],
+                    [snappedDiff.positionXZ[0], regY1, snappedDiff.positionXZ[1]],
+                  ],
+                  activeDiffObs,
+                  branchHalfSpan,
+                ).length <= regRes.riserClashes
+              const [regX, regZ] = snappedDiffClear ? snappedDiff!.positionXZ : regRes.spot
+              const effTermY =
+                roomVaultVol && hasVerifiedCollarTieChase
+                  ? round2(roomVaultVol.collarTieTopY - 0.14)
+                  : termY
+              regPos = [regX, effTermY, regZ]
+              branchToPos = [regPos[0], roomVaultVol && hasVerifiedCollarTieChase ? effTermY : branchEndY, regPos[2]]
+            }
           }
           // Register placed diffuser as a spacing obstacle (1.1m min center-to-center) so sibling diffusers never stack
           placedInRoomObstacles.push({
@@ -4883,15 +5104,23 @@ export function planHvacAutoPopulate(
             }
           }
           const branchPlenumY =
-            branchMaxY !== undefined ? Math.min(plenumY, branchMaxY) : plenumY
+            branchCustomPlenumY !== null
+              ? branchCustomPlenumY
+              : branchMaxY !== undefined
+                ? Math.min(plenumY, branchMaxY)
+                : plenumY
+          const branchObstacles =
+            roomVaultVol && hasVerifiedCollarTieChase
+              ? zObstacles.filter((o) => o.id !== roomVaultVol.id)
+              : zObstacles
           const branchRoute = routeHvacDuctRun({
             from: tapPt,
             to: branchToPos,
             plenumY: branchPlenumY,
-            maxPlenumY: branchMaxY,
+            maxPlenumY: branchCustomPlenumY !== null ? Math.max(branchCustomPlenumY, branchMaxY ?? 0) : branchMaxY,
             ductHalfSpanM: branchHalfSpan,
             allowDiagonalBranch: false,
-            obstacles: zObstacles,
+            obstacles: branchObstacles,
             xzBounds: zIndoorBounds,
             roofEnvelope: atticRoof,
             footprintContains,
@@ -5017,7 +5246,20 @@ export function planHvacAutoPopulate(
           : zObstacles
 
       // Central Return Grille + Return Trunk back to Return Plenum (IMC 601 / IMC 601.5 / IRC M1602.2)
-      const eligibleReturnRooms = zRooms
+      const vaultedPolygons = vaultedObstacleBoxes.map((vv) => vv.polygon)
+      const isRoomVaulted = (r: (typeof zRooms)[number]): boolean =>
+        vaultedPolygons.some(
+          (vp) =>
+            pointInPolygon2D(r.centroid[0], r.centroid[1], vp) ||
+            r.polygon.some(([vx, vz]) =>
+              pointInPolygon2D(
+                vx + (r.centroid[0] - vx) * 0.2,
+                vz + (r.centroid[1] - vz) * 0.2,
+                vp,
+              ),
+            ),
+        )
+      const baseEligibleReturnRooms = zRooms
         .filter(
           (r) =>
             isOpenConceptLivingKitchenRoom(r.name, r.category) ||
@@ -5038,11 +5280,18 @@ export function planHvacAutoPopulate(
               ? 3
               : r.category === 'living'
                 ? 2
-                : isOpenConceptLivingKitchenRoom(r.name, r.category)
-                  ? 0.5
-                  : 1
+                : r.category === 'bedroom'
+                  ? 0.2
+                  : /laundry|utility|mud|pantry|closet/i.test(r.name)
+                    ? 0.35
+                    : isOpenConceptLivingKitchenRoom(r.name, r.category)
+                      ? 1.4
+                      : 1.5
           return rank(b) - rank(a)
         })
+      const nonVaultedReturnRooms = baseEligibleReturnRooms.filter((r) => !isRoomVaulted(r))
+      const eligibleReturnRooms =
+        nonVaultedReturnRooms.length > 0 ? nonVaultedReturnRooms : baseEligibleReturnRooms
       const placedReturnGrille = detectedFurnishingItems.find(
         (it) =>
           !adoptedFurnishingIds.has(it.sourceId) &&
@@ -5181,7 +5430,10 @@ export function planHvacAutoPopulate(
           bounds: zBounds,
           minFloorClearanceM: retMinClear,
           insidePolygon: candRoom.polygon,
-          excludePolygons: prohibitedReturnPolygons,
+          excludePolygons:
+            nonVaultedReturnRooms.length > 0
+              ? [...prohibitedReturnPolygons, ...vaultedPolygons]
+              : prohibitedReturnPolygons,
           floorObstacles: retCeilingObstacles,
         })
 
@@ -5217,14 +5469,39 @@ export function planHvacAutoPopulate(
                 bounds: zBounds,
                 minFloorClearanceM: retMinClear,
                 insidePolygon: candRoom.polygon,
-                excludePolygons: prohibitedReturnPolygons,
+                excludePolygons:
+                  nonVaultedReturnRooms.length > 0
+                    ? [...prohibitedReturnPolygons, ...vaultedPolygons]
+                    : prohibitedReturnPolygons,
                 floorObstacles: retCeilingObstacles,
               })
             }
           }
         }
 
-        const candPos: Vec3 = [spotRes.spot[0], retGrilleY, spotRes.spot[1]]
+        const snappedRet = zUseTrueAtticPlenum
+          ? snapRiserToJoistBay(spotRes.spot, retClashSpan.horizontal * 2, levelJoistGrid, candRoom.polygon)
+          : null
+        const snappedRetClear =
+          snappedRet !== null &&
+          pointInPolygon2D(snappedRet.positionXZ[0], snappedRet.positionXZ[1], candRoom.polygon) &&
+          !isInsideProhibitedOverlap(snappedRet.positionXZ[0], snappedRet.positionXZ[1]) &&
+          !(
+            nonVaultedReturnRooms.length > 0 &&
+            vaultedPolygons.some((vp) => pointInPolygon2D(snappedRet.positionXZ[0], snappedRet.positionXZ[1], vp))
+          ) &&
+          detectHvacClashes(
+            [
+              [snappedRet.positionXZ[0], retGrilleY, snappedRet.positionXZ[1]],
+              [snappedRet.positionXZ[0], retPlenumY, snappedRet.positionXZ[1]],
+            ],
+            retRoutingObstacles,
+            retClashSpan,
+          ).length <= spotRes.riserClashes &&
+          minClearanceToObstaclesXZ(snappedRet.positionXZ[0], snappedRet.positionXZ[1], retCeilingObstacles) >=
+            Math.min(retMinClear, spotRes.floorClear - 1e-3)
+        const finalRetXZ = snappedRetClear ? snappedRet!.positionXZ : spotRes.spot
+        const candPos: Vec3 = [finalRetXZ[0], retGrilleY, finalRetXZ[1]]
         const inProhibited = isSynthesizedCorridor
           ? !spotRes.foundValid || !isClearOfProhibitedCorridorMargin(candPos[0], candPos[2])
           : isInsideProhibitedOverlap(candPos[0], candPos[2])
