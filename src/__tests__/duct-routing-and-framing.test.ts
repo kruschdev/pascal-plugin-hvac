@@ -1129,4 +1129,58 @@ describe('Priority #3 Obstacle-Aware Duct Routing & Structural/Bones Framing Cle
       }
     }
   })
+
+  test('Phase 5 kernel delegation regressions: nested container parentId level resolution & empty/NaN primary dimension fallbacks', () => {
+    const sceneNodes: Record<string, SceneNodeLike> = {
+      bldg: { id: 'bldg', type: 'building' },
+      lvl1: { id: 'lvl1', type: 'level', parentId: 'bldg', level: 0, elevation: 0, height: 3.0 },
+      lvl2: { id: 'lvl2', type: 'level', parentId: 'bldg', level: 1, elevation: 3.0, height: 2.7 },
+      sysUp: { id: 'sysUp', type: 'group', parentId: 'lvl2' },
+      ductNested: {
+        id: 'ductNested',
+        type: 'hvac:duct-run',
+        parentId: 'sysUp',
+        shape: 'round',
+        diameter: '',
+        diameterIn: 14,
+        path: [
+          [0, 2.5, 1.0],
+          [4, 2.5, 1.0],
+        ],
+      },
+    }
+
+    // Obstacle sits on Level 2 at world Y = 3.0 + 2.5 = 5.5m; 14" diameter (0.3556m -> 0.1778m radius)
+    const beamLvl2: FramingMemberObstacle = {
+      id: 'beam_lvl2',
+      role: 'beam',
+      levelId: 'lvl2',
+      start: [2.0, 5.5, 0.0],
+      end: [2.0, 5.5, 2.0],
+      widthM: 0.09,
+      depthM: 0.24,
+    }
+
+    const clashes = auditDuctFramingClashes([sceneNodes.ductNested!], [beamLvl2], Number.NaN, sceneNodes)
+    expect(clashes.length).toBe(1)
+    expect(clashes[0]!.ductRunId).toBe('ductNested')
+    expect(clashes[0]!.framingMemberId).toBe('beam_lvl2')
+    expect(clashes[0]!.ductRadiusOrHalfWidthM).toBeCloseTo((14 * 0.0254) / 2, 3)
+
+    // Corrupt intermediate NaN vertex fails closed rather than welding phantom diagonal
+    const corruptDuct: SceneNodeLike = {
+      id: 'ductCorrupt',
+      type: 'hvac:duct-run',
+      parentId: 'lvl2',
+      shape: 'round',
+      diameter: 0,
+      diameterIn: 12,
+      path: [
+        [0, 2.5, 0],
+        [2, Number.NaN, 1],
+        [4, 2.5, 2],
+      ],
+    }
+    expect(auditDuctFramingClashes([corruptDuct], [beamLvl2], 0.008, sceneNodes)).toHaveLength(0)
+  })
 })

@@ -15,12 +15,14 @@ import {
   type CanonicalWall,
   type CavityBand,
   type CavityRouteResult,
+  type CeilingJoistPlaneEnvelope,
   type SceneNodeLike as KernelSceneNodeLike,
   type LegalCavityGraph,
   type LevelFootprintModel,
   type OccupancyObstacle,
   type OrientedPrismY,
   TradeOccupancyGrid,
+  type WallSegmentLike2D,
   compileBuildingAnatomy,
   compileLegalCavityGraph,
   compileLevelFootprint,
@@ -32,6 +34,8 @@ import {
   extractLevelOpeningPrisms,
   extractTradeOccupancyObstacles,
   isHighestWalledLevelInBuilding,
+  pathClearOfCeilingJoists as kernelPathClearOfCeilingJoists,
+  pathClearOfOpenRoomHang,
   pointInPolygon2D as kernelPointInPolygon2D,
   polygonAreaAndCentroid as kernelPolygonAreaAndCentroid,
   polylineLengthM as kernelPolylineLengthM,
@@ -656,19 +660,8 @@ export function findNearestExteriorWallPoints(params: {
   return results
 }
 
-export type CeilingJoistPlaneEnvelope = {
-  readonly segId: string
-  readonly px: number
-  readonly pz: number
-  readonly cosR: number
-  readonly sinR: number
-  readonly localMinX: number
-  readonly localMaxX: number
-  readonly localMinZ: number
-  readonly localMaxZ: number
-  readonly joistBotY: number
-  readonly joistTopY: number
-}
+export type { CeilingJoistPlaneEnvelope, WallSegmentLike2D }
+export { pathClearOfOpenRoomHang }
 
 export type AtticRoofEnvelope = {
   wallH: number
@@ -1324,149 +1317,7 @@ export function pathClearOfCeilingJoists(
   halfV: number,
   halfH = 0,
 ): boolean {
-  const planes = roof?.joistPlanes
-  if (!planes || planes.length === 0) return true
-  const vaults = roof?.vaultedPolygons
-  const hv = Math.max(0.01, halfV)
-  const hh = Math.max(0, halfH)
-  for (let i = 1; i < path.length; i++) {
-    const a = path[i - 1]!
-    const b = path[i]!
-    const dHoriz = Math.hypot(b[0] - a[0], b[2] - a[2])
-    if (dHoriz < 0.025) continue
-    const segMinY = Math.min(a[1], b[1]) - hv
-    const segMaxY = Math.max(a[1], b[1]) + hv
-    const activePlanes = planes.filter(
-      (jp) => segMaxY > jp.joistBotY - 0.006 && segMinY < jp.joistTopY + 0.006,
-    )
-    if (activePlanes.length === 0) continue
-    const segLen = Math.hypot(dHoriz, b[1] - a[1])
-    const steps = Math.max(2, Math.ceil(segLen / 0.18))
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps
-      const px = a[0] + (b[0] - a[0]) * t
-      const py = a[1] + (b[1] - a[1]) * t
-      const pz = a[2] + (b[2] - a[2]) * t
-      if (vaults && vaults.length > 0) {
-        const inVaultAt = (qx: number, qz: number): boolean =>
-          vaults.some((vp) => pointInPolygon2D(qx, qz, vp))
-        const allInVault =
-          hh > 0.01
-            ? inVaultAt(px, pz) &&
-              inVaultAt(px - hh, pz - hh) &&
-              inVaultAt(px + hh, pz - hh) &&
-              inVaultAt(px - hh, pz + hh) &&
-              inVaultAt(px + hh, pz + hh)
-            : inVaultAt(px, pz)
-        if (allInVault) continue
-      }
-      for (const jp of activePlanes) {
-        if (py + hv <= jp.joistBotY - 0.006 || py - hv >= jp.joistTopY + 0.006) continue
-        const dx = px - jp.px
-        const dz = pz - jp.pz
-        const lx = dx * jp.cosR - dz * jp.sinR
-        const lz = dx * jp.sinR + dz * jp.cosR
-        if (
-          lx >= jp.localMinX - hh &&
-          lx <= jp.localMaxX + hh &&
-          lz >= jp.localMinZ - hh &&
-          lz <= jp.localMaxZ + hh
-        ) {
-          return false
-        }
-      }
-    }
-  }
-  return true
-}
-
-export type WallSegmentLike2D = {
-  readonly start: readonly [number, number]
-  readonly end: readonly [number, number]
-}
-
-/**
- * Verify that on an attic-ducted level (`ceilH > 1.8m`), no horizontal MEP segment (`dHoriz > 0.28m`)
- * floats exposed in open room air (`minFloorSoffitY < midY < ceilH - 0.025`) farther than `maxWallDistM`
- * (`0.24m`) from a structural or partition wall (`MEP-HANG-01`).
- */
-export function pathClearOfOpenRoomHang(
-  path: ReadonlyArray<Vec3>,
-  walls: ReadonlyArray<WallSegmentLike2D> | undefined,
-  ceilH: number,
-  options?: {
-    maxWallDistM?: number
-    minFloorSoffitY?: number
-    footprintContains?: (x: number, z: number) => boolean
-  },
-): boolean {
-  if (!walls || walls.length === 0 || ceilH <= 1.8) return true
-  const maxWallDistM = options?.maxWallDistM ?? 0.24
-  const minFloorSoffitY = options?.minFloorSoffitY ?? 0.115
-  const ceilCutY = ceilH - 0.025
-  const fp = options?.footprintContains
-
-  const minDistToAnyWall = (px: number, pz: number): number => {
-    let best = Number.POSITIVE_INFINITY
-    for (let wi = 0; wi < walls.length; wi++) {
-      const w = walls[wi]!
-      const d = kernelDistancePointToSegment2D(px, pz, w.start[0], w.start[1], w.end[0], w.end[1])
-      if (d < best) {
-        best = d
-        if (best <= maxWallDistM) return best
-      }
-    }
-    return best
-  }
-
-  let exposedRunM = 0
-  for (let i = 1; i < path.length; i++) {
-    const a = path[i - 1]!
-    const b = path[i]!
-    const dHoriz = Math.hypot(b[0] - a[0], b[2] - a[2])
-    if (dHoriz <= 1e-4) {
-      if (Math.max(a[1], b[1]) >= ceilCutY || Math.min(a[1], b[1]) <= minFloorSoffitY) {
-        exposedRunM = 0
-      }
-      continue
-    }
-    const dy = b[1] - a[1]
-    let t0 = 0
-    let t1 = 1
-    if (Math.abs(dy) <= 1e-5) {
-      if (a[1] <= minFloorSoffitY || a[1] >= ceilCutY) {
-        exposedRunM = 0
-        continue
-      }
-    } else {
-      const ta = (minFloorSoffitY - a[1]) / dy
-      const tb = (ceilCutY - a[1]) / dy
-      t0 = Math.max(0, Math.min(ta, tb))
-      t1 = Math.min(1, Math.max(ta, tb))
-      if (t1 <= t0 + 1e-6) {
-        exposedRunM = 0
-        continue
-      }
-    }
-    const bandHoriz = dHoriz * (t1 - t0)
-    const steps = Math.max(2, Math.ceil(bandHoriz / 0.14))
-    const stepHoriz = bandHoriz / steps
-    if (t0 > 1e-4) exposedRunM = 0
-    for (let s = 0; s <= steps; s++) {
-      const t = t0 + ((t1 - t0) * s) / steps
-      const px = a[0] + (b[0] - a[0]) * t
-      const pz = a[2] + (b[2] - a[2]) * t
-      const dWall = minDistToAnyWall(px, pz)
-      if (dWall <= maxWallDistM || (dWall > 1.25 && fp && !fp(px, pz))) {
-        exposedRunM = 0
-        continue
-      }
-      if (s > 0) exposedRunM += stepHoriz
-      if (exposedRunM > 0.28) return false
-    }
-    if (t1 < 1 - 1e-4) exposedRunM = 0
-  }
-  return true
+  return kernelPathClearOfCeilingJoists(path, roof, halfV, halfH)
 }
 
 const obstacleCache = new WeakMap<
