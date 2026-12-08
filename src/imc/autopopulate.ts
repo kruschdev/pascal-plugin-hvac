@@ -879,9 +879,11 @@ function snapPointToRoomWall(
         const otherInsideBuilding = footprintContains ? footprintContains(otherX, otherZ) : true
         const isInteriorWall = otherInsideBuilding && !pointInPolygon2D(otherX, otherZ, room.polygon) && w.lengthM >= 1.2
         const allowedOther = otherSideAllowed ? otherSideAllowed(otherX, otherZ) : true
+        // A disallowed far side (garage, wet room, open porch/exterior) is a hard reject, never a soft penalty:
+        // otherwise a room whose every wall is disallowed would still vent into the worst neighbour.
+        if (!allowedOther) continue
         const score =
           (isInteriorWall ? 20 : 0) +
-          (allowedOther ? 0 : -200) +
           (frac === 0.5 ? 4 : 0) -
           distToCentroid
         if (score > bestScore) {
@@ -4060,12 +4062,20 @@ export function planHvacAutoPopulate(
         _wallCoord: number,
         fixedCoord: number,
         axis: 'z' | 'x',
-      ): { coord: number; doorClear: boolean; plumbClear: boolean; sibClear: boolean } => {
+      ): { coord: number; doorClear: boolean; plumbClear: boolean; sibClear: boolean; wallBacked: boolean } => {
         const safeLo = Math.min(lo, hi)
         const safeHi = Math.max(lo, hi)
+        const wallInCoord = _wallCoord + (fixedCoord >= _wallCoord ? -0.25 : 0.25)
         const evalCand = (v: number) => {
           const cx = axis === 'z' ? fixedCoord : v
           const cz = axis === 'z' ? v : fixedCoord
+          // The 0.88m-wide condenser (+0.45m wall-proximity tolerance of footprintContains) must be backed by building wall along its full width (never overhanging a
+          // facade corner or floating off a stepped/L-shaped footprint where the wall ends).
+          const wallBacked =
+            !footprintContains ||
+            (axis === 'z'
+              ? footprintContains(wallInCoord, cz - 0.55) && footprintContains(wallInCoord, cz + 0.55)
+              : footprintContains(cx - 0.55, wallInCoord) && footprintContains(cx + 0.55, wallInCoord))
           let minPlumbDist = Infinity
           for (const o of allExtPlumbingObstacles) {
             const ox = (o.box.minX + o.box.maxX) / 2
@@ -4085,13 +4095,14 @@ export function planHvacAutoPopulate(
           const shiftPenalty = Math.abs(v - baseCoord) * 1.5
           const score =
             (fpClear ? 200 : -600) +
+            (wallBacked ? 180 : -550) +
             (elecClear ? 260 : -520) +
             (doorClear ? 300 : -450) +
             (plumbClear ? 120 : -180) +
             (sibClear ? 150 : -250) +
             (winClear ? 12 : 0) -
             shiftPenalty
-          return { coord: v, doorClear, plumbClear, sibClear, elecClear, fpClear, score }
+          return { coord: v, doorClear, plumbClear, sibClear, elecClear, fpClear, wallBacked, score }
         }
         const primary = clampToSpan(baseCoord, safeLo, safeHi)
         const candidates: number[] = [primary]
@@ -4145,6 +4156,7 @@ export function planHvacAutoPopulate(
             (picked.doorClear ? 300 : -450) +
             (picked.sibClear ? 140 : -240) +
             (picked.plumbClear ? 80 : -120) +
+            (picked.wallBacked ? 0 : -300) +
             (facadeHasDoor ? -35 : 0) +
             (minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -15 : 0) +
             prefBonus +
@@ -4177,6 +4189,7 @@ export function planHvacAutoPopulate(
           (picked.doorClear ? 300 : -450) +
           (picked.sibClear ? 140 : -240) +
           (picked.plumbClear ? 80 : -120) +
+            (picked.wallBacked ? 0 : -300) +
           (facadeHasDoor ? -35 : 0) +
           (minDistToWindows(x, z) < MIN_WIN_PLUMB_CLEARANCE_M ? -15 : 0) +
           prefBonus +
@@ -5829,11 +5842,12 @@ export function planHvacAutoPopulate(
               regKind = 'supply-wall-register'
               isVaultPerimeterWallRegister = true
               const highWallY = round2(Math.min(levelH - 0.25, 2.25))
-              const trunkRef = supplyTrunks[0]?.path[0] ?? [room.centroid[0], plenumY, room.centroid[1]]
+              const trunkSpines = supplyTrunks.map((st) => st.path)
               let bestWx = targetX
               let bestWz = targetZ
               let bestBackX = targetX
               let bestBackZ = targetZ
+              let bestWRot = 0
               let bestWDist = Number.POSITIVE_INFINITY
               for (let vi = 0; vi < room.polygon.length; vi++) {
                 const a = room.polygon[vi]!
@@ -5859,8 +5873,12 @@ export function planHvacAutoPopulate(
                 const mz = round2(ez + inUz * 0.06)
                 const outBx = round2(ex - inUx * 0.22)
                 const outBz = round2(ez - inUz * 0.22)
+                // The wall cavity behind the register must be conditioned interior space: never an attached garage
+                // (fire-separation wall, IRC R302.5.2) and never an exterior wall.
+                const garageBacked = isInsideAnyGarage(outBx, outBz)
                 const outsideIsIndoor =
                   isPointStrictlyInsideBuilding(outBx, outBz, walls, rawRooms) &&
+                  !garageBacked &&
                   !pointInPolygon2D(outBx, outBz, roomVaultVol.polygon)
                 const tooClosePenalty = terminals.some(
                   (t) =>
@@ -5869,10 +5887,36 @@ export function planHvacAutoPopulate(
                 )
                   ? 80.0
                   : 0
+                // A register needs a real wall behind it: reject open arches / cased openings where the room polygon edge
+                // runs through air (no stud bay or header to mount into).
+                let wallGap = Number.POSITIVE_INFINITY
+                for (const w of walls) {
+                  const wdx = w.end[0] - w.start[0]
+                  const wdz = w.end[1] - w.start[1]
+                  const wLenSq = wdx * wdx + wdz * wdz
+                  const wt = wLenSq > 1e-9 ? clampToSpan(((ex - w.start[0]) * wdx + (ez - w.start[1]) * wdz) / wLenSq, 0, 1) : 0
+                  wallGap = Math.min(wallGap, Math.hypot(ex - (w.start[0] + wdx * wt), ez - (w.start[1] + wdz * wt)))
+                }
+                const wallBackedPenalty = walls.length > 0 && wallGap > 0.25 ? 300.0 : 0
+                // Keep the register out of door/window opening spans (door heads sit above the 2.25m register height).
+                const openingPenalty = Math.min(minDistToDoors(mx, mz), minDistToWindows(mx, mz)) < 0.7 ? 400.0 : 0
+                // Distance to the nearest point on ANY supply trunk spine (not just the air handler end of trunk #1).
+                let trunkDist = Number.POSITIVE_INFINITY
+                for (const spine of trunkSpines) {
+                  const np = nearestPointOnSpine(spine, mx, mz, plenumY)
+                  trunkDist = Math.min(trunkDist, Math.hypot(mx - np[0], mz - np[2]))
+                }
+                if (!Number.isFinite(trunkDist)) {
+                  const trunkRef = supplyTrunks[0]?.path[0] ?? [room.centroid[0], plenumY, room.centroid[1]]
+                  trunkDist = Math.hypot(mx - trunkRef[0], mz - trunkRef[2])
+                }
                 const d =
-                  Math.hypot(mx - trunkRef[0], mz - trunkRef[2]) * 0.65 +
+                  trunkDist * 0.65 +
                   Math.hypot(mx - targetX, mz - targetZ) * 0.85 +
                   (outsideIsIndoor ? 0 : 40.0) +
+                  (garageBacked ? 400.0 : 0) +
+                  openingPenalty +
+                  wallBackedPenalty +
                   tooClosePenalty
                 if (d < bestWDist) {
                   bestWDist = d
@@ -5880,9 +5924,11 @@ export function planHvacAutoPopulate(
                   bestWz = mz
                   bestBackX = outsideIsIndoor ? outBx : mx
                   bestBackZ = outsideIsIndoor ? outBz : mz
+                  bestWRot = round2(Math.atan2(inUx, inUz))
                 }
               }
               regPos = [bestWx, highWallY, bestWz]
+              regRot = bestWRot
               branchToPos = [bestBackX, highWallY, bestBackZ]
             } else {
               const [inbX, inbZ] = pullDiffuserInboardFromEave(targetX, targetZ)
@@ -6087,19 +6133,38 @@ export function planHvacAutoPopulate(
           const strictTransferContains = hasFootprintGeometry
             ? (x: number, z: number) => isPointInsideBuildingFootprint(x, z, walls, rawRooms, 0.05)
             : undefined
+          const transferConditionedPolys = rooms
+            .filter((r) => r.category !== 'garage' && r.category !== 'exterior')
+            .map((r) => r.polygon)
+          const rayHitsConditionedRoom = (ox: number, oz: number, dx: number, dz: number): boolean => {
+            for (let d = 0.4; d <= 12; d += 0.4) {
+              const px = ox + dx * d
+              const pz = oz + dz * d
+              if (transferConditionedPolys.some((poly) => pointInPolygon2D(px, pz, poly))) return true
+            }
+            return false
+          }
           const transferOtherSideAllowed = (ox: number, oz: number): boolean => {
             if (strictTransferContains && !strictTransferContains(ox, oz)) return false
             if (isInsideAnyGarage(ox, oz)) return false
             for (const other of rooms) {
-              if (
-                other.id !== room.id &&
-                (other.category === 'bathroom' || other.category === 'laundry' || other.category === 'garage') &&
-                pointInPolygon2D(ox, oz, other.polygon)
-              ) {
-                return false
+              if (other.id !== room.id && pointInPolygon2D(ox, oz, other.polygon)) {
+                return (
+                  other.category !== 'bathroom' &&
+                  other.category !== 'laundry' &&
+                  other.category !== 'garage' &&
+                  other.category !== 'exterior'
+                )
               }
             }
-            return true
+            // Unzoned pocket behind the wall (interior hallway vs. covered/screened porch): a transfer grille
+            // must never vent a bedroom to open exterior space, so require conditioned rooms on all 4 sides.
+            return (
+              rayHitsConditionedRoom(ox, oz, 1, 0) &&
+              rayHitsConditionedRoom(ox, oz, -1, 0) &&
+              rayHitsConditionedRoom(ox, oz, 0, 1) &&
+              rayHitsConditionedRoom(ox, oz, 0, -1)
+            )
           }
           const transferSnap =
             walls.length > 0
