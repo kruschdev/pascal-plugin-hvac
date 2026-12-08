@@ -4066,16 +4066,24 @@ export function planHvacAutoPopulate(
         const safeLo = Math.min(lo, hi)
         const safeHi = Math.max(lo, hi)
         const wallInCoord = _wallCoord + (fixedCoord >= _wallCoord ? -0.25 : 0.25)
+        // Strict (5 cm) footprint predicate: `footprintContains` carries a 0.45m wall-proximity tolerance that would
+        // let a 0.88m condenser overhang a facade corner by up to ~0.34m.
+        const strictWallContains = hasFootprintGeometry
+          ? (x: number, z: number) => isPointInsideBuildingFootprint(x, z, walls, rawRooms, 0.05)
+          : undefined
         const evalCand = (v: number) => {
           const cx = axis === 'z' ? fixedCoord : v
           const cz = axis === 'z' ? v : fixedCoord
           // The 0.88m-wide condenser (+0.45m wall-proximity tolerance of footprintContains) must be backed by building wall along its full width (never overhanging a
           // facade corner or floating off a stepped/L-shaped footprint where the wall ends).
-          const wallBacked =
-            !footprintContains ||
-            (axis === 'z'
-              ? footprintContains(wallInCoord, cz - 0.55) && footprintContains(wallInCoord, cz + 0.55)
-              : footprintContains(cx - 0.55, wallInCoord) && footprintContains(cx + 0.55, wallInCoord))
+          const wallBacked = strictWallContains
+            ? axis === 'z'
+              ? strictWallContains(wallInCoord, cz - 0.5) && strictWallContains(wallInCoord, cz + 0.5)
+              : strictWallContains(cx - 0.5, wallInCoord) && strictWallContains(cx + 0.5, wallInCoord)
+            : !footprintContains ||
+              (axis === 'z'
+                ? footprintContains(wallInCoord, cz - 0.9) && footprintContains(wallInCoord, cz + 0.9)
+                : footprintContains(cx - 0.9, wallInCoord) && footprintContains(cx + 0.9, wallInCoord))
           let minPlumbDist = Infinity
           for (const o of allExtPlumbingObstacles) {
             const ox = (o.box.minX + o.box.maxX) / 2
@@ -5859,7 +5867,12 @@ export function planHvacAutoPopulate(
                 const ux = edx / eLen
                 const uz = edz / eLen
                 const margin = Math.min(0.35, eLen * 0.25)
-                const proj = clampToSpan((targetX - a[0]) * ux + (targetZ - a[1]) * uz, margin, eLen - margin)
+                const baseProj = (targetX - a[0]) * ux + (targetZ - a[1]) * uz
+                // Slide along each edge so a door, sibling register, or wall gap never forces the register onto the
+                // wrong (exterior / garage) wall while >6m of this wall is clear.
+                for (const slide of [0, -0.9, 0.9, -1.8, 1.8, -2.7, 2.7]) {
+                const proj = clampToSpan(baseProj + slide, margin, eLen - margin)
+                if (slide !== 0 && Math.abs(proj - clampToSpan(baseProj, margin, eLen - margin)) < 0.05) continue
                 const ex = a[0] + ux * proj
                 const ez = a[1] + uz * proj
                 let inUx = -uz
@@ -5898,6 +5911,19 @@ export function planHvacAutoPopulate(
                   wallGap = Math.min(wallGap, Math.hypot(ex - (w.start[0] + wdx * wt), ez - (w.start[1] + wdz * wt)))
                 }
                 const wallBackedPenalty = walls.length > 0 && wallGap > 0.25 ? 300.0 : 0
+                // The vertical drop behind the register must clear structural headers / transfer beams (cased arch
+                // piers, door headers) and plumbing: penalize every clash so the register slides to a clear bay.
+                const riserBx = outsideIsIndoor ? outBx : mx
+                const riserBz = outsideIsIndoor ? outBz : mz
+                const riserClashPenalty =
+                  detectHvacClashes(
+                    [
+                      [riserBx, highWallY, riserBz],
+                      [riserBx, plenumY, riserBz],
+                    ],
+                    zObstacles,
+                    branchHalfSpan,
+                  ).length * 300.0
                 // Keep the register out of door/window opening spans (door heads sit above the 2.25m register height).
                 const openingPenalty = Math.min(minDistToDoors(mx, mz), minDistToWindows(mx, mz)) < 0.7 ? 400.0 : 0
                 // Distance to the nearest point on ANY supply trunk spine (not just the air handler end of trunk #1).
@@ -5914,9 +5940,10 @@ export function planHvacAutoPopulate(
                   trunkDist * 0.65 +
                   Math.hypot(mx - targetX, mz - targetZ) * 0.85 +
                   (outsideIsIndoor ? 0 : 40.0) +
-                  (garageBacked ? 400.0 : 0) +
+                  (garageBacked ? 5000.0 : 0) +
                   openingPenalty +
                   wallBackedPenalty +
+                  riserClashPenalty +
                   tooClosePenalty
                 if (d < bestWDist) {
                   bestWDist = d
@@ -5925,6 +5952,7 @@ export function planHvacAutoPopulate(
                   bestBackX = outsideIsIndoor ? outBx : mx
                   bestBackZ = outsideIsIndoor ? outBz : mz
                   bestWRot = round2(Math.atan2(inUx, inUz))
+                }
                 }
               }
               regPos = [bestWx, highWallY, bestWz]
@@ -6137,9 +6165,12 @@ export function planHvacAutoPopulate(
             .filter((r) => r.category !== 'garage' && r.category !== 'exterior')
             .map((r) => r.polygon)
           const rayHitsConditionedRoom = (ox: number, oz: number, dx: number, dz: number): boolean => {
-            for (let d = 0.4; d <= 12; d += 0.4) {
+            for (let d = 0.25; d <= 12; d += 0.25) {
               const px = ox + dx * d
               const pz = oz + dz * d
+              // Never tunnel through the exterior or an attached garage to reach a distant conditioned wing.
+              if (strictTransferContains && !strictTransferContains(px, pz)) return false
+              if (isInsideAnyGarage(px, pz)) return false
               if (transferConditionedPolys.some((poly) => pointInPolygon2D(px, pz, poly))) return true
             }
             return false
