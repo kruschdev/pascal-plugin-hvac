@@ -307,6 +307,8 @@ export function sizeDuctForCfm(params: {
   heightIn: number
   velocityFpm: number
   frictionRateInWgPer100Ft: number
+  compliant: boolean
+  exceedsMaxSize: boolean
   codeRef: string
 } {
   const {
@@ -343,6 +345,8 @@ export function sizeDuctForCfm(params: {
           heightIn: d,
           velocityFpm: hyd.velocityFpm,
           frictionRateInWgPer100Ft: hyd.frictionRateInWgPer100Ft,
+          compliant: true,
+          exceedsMaxSize: false,
           codeRef: hyd.codeRef,
         }
       }
@@ -356,6 +360,8 @@ export function sizeDuctForCfm(params: {
       heightIn: maxD,
       velocityFpm: hyd.velocityFpm,
       frictionRateInWgPer100Ft: hyd.frictionRateInWgPer100Ft,
+      compliant: hyd.velocityOk,
+      exceedsMaxSize: !hyd.velocityOk,
       codeRef: hyd.codeRef,
     }
   }
@@ -388,6 +394,8 @@ export function sizeDuctForCfm(params: {
           heightIn: height,
           velocityFpm: hyd.velocityFpm,
           frictionRateInWgPer100Ft: hyd.frictionRateInWgPer100Ft,
+          compliant: true,
+          exceedsMaxSize: false,
           codeRef: hyd.codeRef,
         }
       }
@@ -414,6 +422,8 @@ export function sizeDuctForCfm(params: {
     heightIn: fallbackH,
     velocityFpm: hyd.velocityFpm,
     frictionRateInWgPer100Ft: hyd.frictionRateInWgPer100Ft,
+    compliant: hyd.velocityOk,
+    exceedsMaxSize: !hyd.velocityOk,
     codeRef: hyd.codeRef,
   }
 }
